@@ -1336,7 +1336,6 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
         self.assertEqual(disk["project"], str(proj))
         for extra, field in (
             ({"snapshot": snap_dir}, "project"),
-            ({"project": str(proj)}, "snapshot"),
             ({"project": str(self.tmp), "snapshot": snap_dir}, "project"),
             ({"project": str(proj), "snapshot": "other-snap"}, "snapshot"),
         ):
@@ -1345,9 +1344,13 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
                 self.assertTrue(err_f, out_f)
                 self.assertIn(f"followup_binding_mismatch:{field}", out_f)
         self.assertEqual(runner.call_count, 1)
+        # Omitted snapshot defaults to the authorized prior job snapshot (PR #98 thread 0002).
+        out_default, err_default = self._run({"prompt": "f", "mode": "gemini-app", "job_id": jid, "project": str(proj)}, ctx=ctx)
+        self.assertFalse(err_default, out_default)
+        self.assertEqual(runner.call_count, 2)
         out_ok, err_ok = self._run({"prompt": "f", "mode": "gemini-app", "job_id": jid, "project": str(proj), "snapshot": snap_dir}, ctx=ctx)
         self.assertFalse(err_ok, out_ok)
-        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_count, 3)
 
     def test_none_config_loader_return_fails_closed(self) -> None:
         merged = mcp._merge_gemini_app_guard_cfg(None, autopilot)

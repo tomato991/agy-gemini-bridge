@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency Python 3 stdio/UDS MCP server for agy-gemini-bridge (v3.5.0)."""
 from __future__ import annotations
-import argparse, contextlib, difflib, errno, hashlib, inspect, io, json, math, os, re, stat, sys, threading, time
+import argparse, atexit, contextlib, difflib, errno, gc, hashlib, inspect, io, json, math, os, re, stat, sys, threading, time
 try:
     import fcntl as _fcntl
 except ImportError:
@@ -37,6 +37,9 @@ _GA_LIVE_JOBS: Dict[str, Dict[str, Any]] = {}
 _GA_THREADS: Dict[str, threading.Thread] = {}
 _GA_INFLIGHT_CONVS: Dict[str, str] = {}
 _GA_LEASE_TTL_S = 30.0
+_GA_SUPERVISED_TL = threading.local()
+_GA_SUPERVISED_LOCK = threading.Lock()
+_GA_SUPERVISED_ORIG = None
 GEMINI_APP_SINGLE_DISPATCH_RUNNER = None
 GEMINI_APP_SLEEP_FN = None
 
@@ -175,6 +178,24 @@ def _scoped_ctx_env(ctx):
     diff = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v and os.environ.get(k) != v} if isinstance(raw, dict) else {}
     with (_scoped_env(diff) if diff else contextlib.nullcontext()):
         yield
+
+
+def _resolve_caller_bridge_root(ctx: Optional[Dict[str, Any]] = None) -> Path:
+    c = ctx if isinstance(ctx, dict) else {}
+    explicit = c.get("bridge_root")
+    if isinstance(explicit, str) and explicit.strip():
+        return Path(explicit.strip()).expanduser().resolve()
+    raw_env = c.get("env") if isinstance(c.get("env"), dict) else {}
+    for key in ("AGY_GEMINI_BRIDGE_ROOT", "AGY_BRIDGE_ROOT"):
+        val = raw_env.get(key)
+        if isinstance(val, str) and val.strip():
+            return Path(val.strip()).expanduser().resolve()
+    return resolve_bridge_root(None)
+
+
+def _call_with_ctx_env(ctx: Optional[Dict[str, Any]], fn: Any, *args: Any, **kwargs: Any) -> Any:
+    with _scoped_ctx_env(ctx):
+        return fn(*args, **kwargs)
 
 def _call_supported(fn, base, extra):
     kw = dict(base)
@@ -316,6 +337,7 @@ TOOL_DEFINITIONS = [
         "wait_seconds": _prop("number", "Max seconds to wait for isolated task sync result before returning running (ceiling 145)."),
         "gemini_app_mode": _prop("string", "Sandbox task mode for explicit isolated task execution (requires config opt-in).", enum=("readonly", "edit"), default="readonly"),
         "job_id": _prop("string", "Prior isolated task job ID to continue via followup."),
+        "snapshot": _prop("string", "Optional snapshot binding for isolated followup (defaults to the authorized prior job snapshot; disagreement is rejected)."),
         "conv_id": _prop("string", "Existing conversation ID for followup."),
         "task_id": _prop("string", "Task/snapshot ID."),
         "allow_upstream_autocontinue": _prop("boolean", "Explicitly allow upstream auto-continue retry policy when no single-dispatch runner is available."),
@@ -670,14 +692,13 @@ def _find_gemini_app_followup_record(bridge_root: Path, conv_id: Optional[str] =
             return rec
         return None
     recs = [r for r in _list_gemini_app_job_records(bridge_root) if r.get("channel") == "gemini-app"]
-    if conv_id:
-        for rec in recs:
-            if rec.get("conv_id") and rec.get("conv_id") == conv_id:
-                return rec
-    if task_id:
-        for rec in recs:
-            if rec.get("task_id") and rec.get("task_id") == task_id:
-                return rec
+    for field, key in (("conv_id", conv_id), ("task_id", task_id)):
+        if not key:
+            continue
+        candidates = [r for r in recs if r.get(field) and r.get(field) == key]
+        succ = next((r for r in candidates if str(r.get("state") or "").upper() == "SUCCEEDED"), None)
+        if succ is not None or candidates:
+            return succ or candidates[0]
     return None
 
 
@@ -727,7 +748,7 @@ def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], 
     rec_snap = rec.get("snapshot") or rec.get("snapshot_id")
     if rec_proj and str(project or "") != str(rec_proj):
         return "followup_binding_mismatch:project"
-    if rec_snap and str(snapshot or "") != str(rec_snap):
+    if rec_snap and snapshot is not None and str(snapshot or "") != str(rec_snap):
         return "followup_binding_mismatch:snapshot"
     prior_mode = str(rec.get("mode") or "readonly").strip().lower()
     if prior_mode == "readonly" and ga_mode == "edit":
@@ -750,7 +771,31 @@ def _ga_caller_identity(ctx: Optional[Dict[str, Any]]) -> Tuple[str, str]:
     return owner, hashlib.sha256(f"{uid}|{basis}".encode("utf-8")).hexdigest()[:32]
 
 
+def _validate_ga_model_name(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val or len(val) > 128 or val.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+        raise ValueError("model must be a non-empty Gemini.app model name without control characters or leading '-'")
+    return val
+
+
+def _supervised_with_deadline(cmd: Any, *, env: Any, timeout_sec: float, is_running_fn: Any, poll_sec: float = 1.0) -> Any:
+    orig = _GA_SUPERVISED_ORIG
+    if orig is None:
+        raise RuntimeError("supervised upstream runner unavailable")
+    dl_mono = getattr(_GA_SUPERVISED_TL, "deadline_monotonic", None)
+    if dl_mono is not None:
+        remaining = float(dl_mono) - time.monotonic()
+        if remaining <= 0.0:
+            return 124, "", "pre_submit_deadline_exceeded: supervised deadline already expired", False
+        timeout_sec = min(float(timeout_sec), remaining)
+        poll_sec = min(float(poll_sec or 1.0), float(timeout_sec))
+    return orig(cmd, env=env, timeout_sec=timeout_sec, is_running_fn=is_running_fn, poll_sec=poll_sec)
+
+
 def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Tuple[Any, bool]:
+    ctx_env = {k: v for k, v in ((ctx.get("env") if isinstance(ctx, dict) else None) or {}).items() if isinstance(k, str) and isinstance(v, str)} if isinstance(ctx, dict) and isinstance(ctx.get("env"), dict) else {}
     if isinstance(ctx, dict):
         for k in ("gemini_app_dispatcher", "single_dispatch_runner"):
             cand = ctx.get(k)
@@ -764,22 +809,387 @@ def _gemini_app_single_dispatch_runner(ctx: Optional[Dict[str, Any]], cfg: Dict[
     if callable(GEMINI_APP_SINGLE_DISPATCH_RUNNER):
         return GEMINI_APP_SINGLE_DISPATCH_RUNNER, True
     def _upstream_runner(req: Dict[str, Any]) -> Dict[str, Any]:
+        global _GA_SUPERVISED_ORIG
         import gemini_app_backend as gab
-        if req.get("timeout_seconds") is not None:
-            tmo_min_val = max(0.0001, float(req["timeout_seconds"]) / 60.0)
-        else:
-            tmo_min_val = float(req.get("timeout_min") or 10.0)
-        proj = Path(str(req["project_dir"])) if req.get("project_dir") else None
-        return gab.run_gemini_app_task(
-            proj,
-            str(req.get("prompt") or ""),
-            task_id=req.get("task_id"),
-            conv_id=req.get("conv_id"),
-            allow_edit=req.get("mode") == "edit",
-            require_single_dispatch=False,
-            timeout_min=tmo_min_val,
-        )
+        raw_rem = req.get("remaining_timeout_s") if req.get("remaining_timeout_s") is not None else req.get("timeout_seconds")
+        try:
+            rem_s = float(raw_rem) if raw_rem is not None else float(req.get("timeout_min") or 10.0) * 60.0
+        except (TypeError, ValueError):
+            rem_s = float(req.get("timeout_min") or 10.0) * 60.0
+        if req.get("deadline_monotonic") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                rem_s = min(rem_s, float(req["deadline_monotonic"]) - time.monotonic())
+        if not math.isfinite(rem_s) or rem_s <= 0.0:
+            return {"ok": False, "status": "BLOCKED", "code": "pre_submit_deadline_exceeded", "error": "pre_submit_deadline_exceeded", "auto_retried": False, "upstream_retry_policy": "not_dispatched"}
+        tmo_min_val = max(0.0001, rem_s / 60.0)
+        model_name = _validate_ga_model_name(req.get("model")) if req.get("model") is not None else None
+        run_env = {**os.environ, **ctx_env, "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": f"{max(0.2, rem_s):.3f}"}
+        prev_supervised = None
+        patched_supervised = False
+        with _GA_SUPERVISED_LOCK:
+            cur_supervised = getattr(gab, "_run_supervised_upstream", None)
+            if callable(cur_supervised) and getattr(cur_supervised, "__name__", "") != "_supervised_with_deadline":
+                prev_supervised = cur_supervised
+                _GA_SUPERVISED_ORIG = cur_supervised
+                gab._run_supervised_upstream = _supervised_with_deadline
+                patched_supervised = True
+        prev_dl = getattr(_GA_SUPERVISED_TL, "deadline_monotonic", None)
+        _GA_SUPERVISED_TL.deadline_monotonic = time.monotonic() + rem_s
+        try:
+            proj = Path(str(req["project_dir"])) if req.get("project_dir") else None
+            return gab.run_gemini_app_task(
+                proj,
+                str(req.get("prompt") or ""),
+                task_id=req.get("task_id"),
+                conv_id=req.get("conv_id"),
+                model=model_name,
+                allow_edit=req.get("mode") == "edit",
+                require_single_dispatch=False,
+                timeout_min=tmo_min_val,
+                env=run_env,
+            )
+        finally:
+            if patched_supervised:
+                with _GA_SUPERVISED_LOCK:
+                    if getattr(gab, "_run_supervised_upstream", None) is _supervised_with_deadline:
+                        gab._run_supervised_upstream = prev_supervised
+            if prev_dl is None:
+                _GA_SUPERVISED_TL.__dict__.pop("deadline_monotonic", None)
+            else:
+                _GA_SUPERVISED_TL.deadline_monotonic = prev_dl
     return _upstream_runner, False
+
+
+_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+_TOML_INT_RE = re.compile(r"^(?:[+-]?(?:0|[1-9](?:_?[0-9])*)|0x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$")
+_TOML_FLOAT_RE = re.compile(r"^[+-]?(?:(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?|(?:0|[1-9](?:_?[0-9])*)[eE][+-]?[0-9](?:_?[0-9])*|inf|nan)$")
+_TOML_DT_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$")
+
+
+class _PolicyTomlParser:
+    """Strict dependency-free TOML syntax parser used when neither tomllib nor tomli exists."""
+
+    def __init__(self, text: str) -> None:
+        self.s, self.n, self.i = text, len(text), 0
+        self.data: Dict[str, Any] = {}
+        self.cur: Dict[str, Any] = self.data
+        self.explicit_tables: set = set()
+
+    def _bad(self) -> None:
+        raise ValueError("malformed TOML policy")
+
+    def _at_newline(self) -> bool:
+        return self.i < self.n and (self.s[self.i] == "\n" or (self.s[self.i] == "\r" and self.i + 1 < self.n and self.s[self.i + 1] == "\n"))
+
+    def _eat_newline(self) -> None:
+        self.i += 2 if self.s[self.i] == "\r" else 1
+
+    def _skip_hws(self) -> None:
+        while self.i < self.n and self.s[self.i] in " \t":
+            self.i += 1
+
+    def _skip_comment(self) -> None:
+        if self.i < self.n and self.s[self.i] == "#":
+            self.i += 1
+            while self.i < self.n and not self._at_newline():
+                ch = self.s[self.i]
+                if (ord(ch) < 32 and ch != "\t") or ord(ch) == 127:
+                    self._bad()
+                self.i += 1
+
+    def _skip_ws(self, multiline: bool) -> None:
+        while True:
+            self._skip_hws()
+            if self.i < self.n and self.s[self.i] == "#":
+                self._skip_comment()
+            if multiline and self._at_newline():
+                self._eat_newline()
+                continue
+            break
+
+    def _end_stmt(self) -> None:
+        self._skip_ws(False)
+        if self.i >= self.n:
+            return
+        if not self._at_newline():
+            self._bad()
+        self._eat_newline()
+
+    def _basic_str(self, multiline: bool) -> str:
+        delim = '"""' if multiline else '"'
+        self.i += len(delim)
+        if multiline and self._at_newline():
+            self._eat_newline()
+        out = []
+        escapes = {'"': '"', "\\": "\\", "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r"}
+        while True:
+            if self.s.startswith(delim, self.i):
+                if not multiline:
+                    self.i += 1
+                    return "".join(out)
+                run = 0
+                while self.i + run < self.n and self.s[self.i + run] == '"':
+                    run += 1
+                if run > 5:
+                    self._bad()
+                self.i += run
+                out.extend('"' for _ in range(max(0, run - 3)))
+                return "".join(out)
+            if self.i >= self.n:
+                self._bad()
+            ch = self.s[self.i]
+            if ch in ("\n", "\r"):
+                if not multiline or not self._at_newline():
+                    self._bad()
+                self._eat_newline()
+                out.append("\n")
+                continue
+            if (ord(ch) < 32 and ch != "\t") or ord(ch) == 127:
+                self._bad()
+            if ch != "\\":
+                out.append(ch)
+                self.i += 1
+                continue
+            self.i += 1
+            if multiline:
+                saved = self.i
+                self._skip_hws()
+                if self._at_newline():
+                    self._eat_newline()
+                    self._skip_ws(True)
+                    continue
+                self.i = saved
+            if self.i >= self.n:
+                self._bad()
+            esc = self.s[self.i]
+            self.i += 1
+            if esc in escapes:
+                out.append(escapes[esc])
+            elif esc in ("u", "U"):
+                width = 4 if esc == "u" else 8
+                hexs = self.s[self.i:self.i + width]
+                if len(hexs) != width or any(c not in "0123456789abcdefABCDEF" for c in hexs):
+                    self._bad()
+                code = int(hexs, 16)
+                if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                    self._bad()
+                out.append(chr(code))
+                self.i += width
+            else:
+                self._bad()
+
+    def _literal_str(self, multiline: bool) -> str:
+        delim = "'''" if multiline else "'"
+        self.i += len(delim)
+        if multiline and self._at_newline():
+            self._eat_newline()
+        out = []
+        while True:
+            if self.s.startswith(delim, self.i):
+                if not multiline:
+                    self.i += 1
+                    return "".join(out)
+                run = 0
+                while self.i + run < self.n and self.s[self.i + run] == "'":
+                    run += 1
+                if run > 5:
+                    self._bad()
+                self.i += run
+                out.extend("'" for _ in range(max(0, run - 3)))
+                return "".join(out)
+            if self.i >= self.n:
+                self._bad()
+            ch = self.s[self.i]
+            if ch in ("\n", "\r"):
+                if not multiline or not self._at_newline():
+                    self._bad()
+                self._eat_newline()
+                out.append("\n")
+                continue
+            if (ord(ch) < 32 and ch != "\t") or ord(ch) == 127:
+                self._bad()
+            out.append(ch)
+            self.i += 1
+
+    def _key_part(self) -> str:
+        self._skip_hws()
+        if self.i >= self.n:
+            self._bad()
+        ch = self.s[self.i]
+        if ch == '"':
+            return self._basic_str(False)
+        if ch == "'":
+            return self._literal_str(False)
+        m = _TOML_BARE_KEY_RE.match(self.s, self.i)
+        if not m:
+            self._bad()
+        self.i = m.end()
+        return m.group(0)
+
+    def _key_path(self) -> list:
+        parts = [self._key_part()]
+        while True:
+            self._skip_hws()
+            if self.i < self.n and self.s[self.i] == ".":
+                self.i += 1
+                parts.append(self._key_part())
+            else:
+                return parts
+
+    def _bare_token(self) -> Any:
+        start = self.i
+        while self.i < self.n and self.s[self.i] not in " \t\r\n,]}#":
+            self.i += 1
+        tok = self.s[start:self.i]
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if _TOML_INT_RE.match(tok):
+            return tok.replace("_", "")
+        if _TOML_FLOAT_RE.match(tok):
+            return float(tok.replace("_", ""))
+        if _TOML_DT_RE.match(tok):
+            return tok
+        self._bad()
+
+    def _store(self, tbl: Dict[str, Any], path: list, val: Any) -> None:
+        cur = tbl
+        for part in path[:-1]:
+            nxt = cur.get(part)
+            if nxt is None:
+                nxt = {}
+                cur[part] = nxt
+            if not isinstance(nxt, dict):
+                self._bad()
+            cur = nxt
+        if path[-1] in cur:
+            self._bad()
+        cur[path[-1]] = val
+
+    def _value(self) -> Any:
+        self._skip_hws()
+        if self.i >= self.n:
+            self._bad()
+        ch = self.s[self.i]
+        if ch == '"':
+            return self._basic_str(self.s.startswith('"""', self.i))
+        if ch == "'":
+            return self._literal_str(self.s.startswith("'''", self.i))
+        if ch == "[":
+            self.i += 1
+            arr = []
+            while True:
+                self._skip_ws(True)
+                if self.i < self.n and self.s[self.i] == "]":
+                    self.i += 1
+                    return arr
+                arr.append(self._value())
+                self._skip_ws(True)
+                if self.i < self.n and self.s[self.i] == ",":
+                    self.i += 1
+                    continue
+                if self.i < self.n and self.s[self.i] == "]":
+                    self.i += 1
+                    return arr
+                self._bad()
+        if ch == "{":
+            self.i += 1
+            tbl: Dict[str, Any] = {}
+            self._skip_hws()
+            if self.i < self.n and self.s[self.i] == "}":
+                self.i += 1
+                return tbl
+            while True:
+                path = self._key_path()
+                self._skip_hws()
+                if self.i >= self.n or self.s[self.i] != "=":
+                    self._bad()
+                self.i += 1
+                self._store(tbl, path, self._value())
+                self._skip_hws()
+                if self.i < self.n and self.s[self.i] == ",":
+                    self.i += 1
+                    continue
+                if self.i < self.n and self.s[self.i] == "}":
+                    self.i += 1
+                    return tbl
+                self._bad()
+        return self._bare_token()
+
+    def _header(self) -> None:
+        is_arr = self.s.startswith("[[", self.i)
+        self.i += 2 if is_arr else 1
+        path = self._key_path()
+        self._skip_hws()
+        closing = "]]" if is_arr else "]"
+        if not self.s.startswith(closing, self.i):
+            self._bad()
+        self.i += len(closing)
+        self._end_stmt()
+        cur = self.data
+        for part in path[:-1]:
+            nxt = cur.get(part)
+            if nxt is None:
+                nxt = {}
+                cur[part] = nxt
+            if not isinstance(nxt, dict):
+                self._bad()
+            cur = nxt
+        last = path[-1]
+        if is_arr:
+            lst = cur.get(last)
+            if lst is None:
+                lst = []
+                cur[last] = lst
+            if not isinstance(lst, list):
+                self._bad()
+            ntbl: Dict[str, Any] = {}
+            lst.append(ntbl)
+            self.cur = ntbl
+            return
+        tkey = tuple(path)
+        if tkey in self.explicit_tables:
+            self._bad()
+        self.explicit_tables.add(tkey)
+        nxt = cur.get(last)
+        if nxt is None:
+            nxt = {}
+            cur[last] = nxt
+        if not isinstance(nxt, dict):
+            self._bad()
+        self.cur = nxt
+
+    def parse(self) -> Dict[str, Any]:
+        while True:
+            self._skip_ws(True)
+            if self.i >= self.n:
+                return self.data
+            if self.s[self.i] == "[":
+                self._header()
+                continue
+            path = self._key_path()
+            self._skip_hws()
+            if self.i >= self.n or self.s[self.i] != "=":
+                self._bad()
+            self.i += 1
+            self._store(self.cur, path, self._value())
+            self._end_stmt()
+
+
+def _ga_policy_from_toml_data(data: Any) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("policy TOML root must be a table")
+    if "airgap" in data and not isinstance(data["airgap"], bool):
+        raise ValueError("airgap must be a boolean")
+    tier_raw = data.get("tier")
+    if tier_raw is not None and not isinstance(tier_raw, str):
+        raise ValueError("tier must be a string")
+    tier = str(tier_raw or "").strip().lower()
+    ga_sec = data.get("gemini_app")
+    if isinstance(ga_sec, dict) and "enabled" in ga_sec and not isinstance(ga_sec["enabled"], bool):
+        raise ValueError("gemini_app.enabled must be a boolean")
+    return {"airgap": data.get("airgap") is True or tier == "airgap", "policy_unreadable": False, "present": True}
 
 
 def _read_ga_project_policy(project_dir: Any) -> Dict[str, Any]:
@@ -804,15 +1214,8 @@ def _read_ga_project_policy(project_dir: Any) -> Dict[str, Any]:
                 except ImportError:
                     _toml = None
             if _toml is not None:
-                data = _toml.loads(text)
-                if not isinstance(data, dict):
-                    raise ValueError("policy TOML root must be a table")
-                tier = str(data.get("tier") or "").strip().lower()
-                return {"airgap": data.get("airgap") is True or tier == "airgap", "policy_unreadable": False, "present": True}
-            import gemini_app_backend as _gab
-            pol = _gab._load_project_policy(pdir)
-            tier_m = re.search(r"(?mi)^\s*tier\s*=\s*[\"']airgap[\"']", text)
-            return {"airgap": bool(pol.get("airgap")) or bool(tier_m), "policy_unreadable": False, "present": True}
+                return _ga_policy_from_toml_data(_toml.loads(text))
+            return _ga_policy_from_toml_data(_PolicyTomlParser(text).parse())
         except Exception:
             return {"airgap": True, "policy_unreadable": True, "code": "policy_unreadable"}
     except Exception:
@@ -1190,12 +1593,17 @@ def _execute_gemini_app_job(
                 return _reconcile_gemini_app_job(jpath, cur)
             if cancel_event is not None and cancel_event.is_set():
                 return _set_ga_state(jpath, "CANCELLED", error="cancelled_pre_submit", code="cancelled_pre_submit", pool_busy_retries=retries, auto_retried=False, retry_count=0, upstream_retry_policy="not_dispatched")
-            if callable(pre_dispatch_fn):
-                gate_err = pre_dispatch_fn()
-                if isinstance(gate_err, dict) and gate_err:
-                    ecode = str(gate_err.get("code") or "policy_blocked")
-                    emsg = str(gate_err.get("error") or ecode)
-                    return _set_ga_state(jpath, "FAILED", code=ecode, error=emsg, pool_busy_retries=retries, auto_retried=False, retry_count=0, completed_ts=time.time(), upstream_retry_policy="not_dispatched")
+        gate_err = pre_dispatch_fn() if callable(pre_dispatch_fn) else None
+        if isinstance(gate_err, dict) and gate_err:
+            ecode = str(gate_err.get("code") or "policy_blocked")
+            emsg = str(gate_err.get("error") or ecode)
+            return _set_ga_state(jpath, "FAILED", code=ecode, error=emsg, pool_busy_retries=retries, auto_retried=False, retry_count=0, completed_ts=time.time(), upstream_retry_policy="not_dispatched")
+        with _GA_LOCK:
+            cur = _read_json_file(jpath) or {}
+            if str(cur.get("state") or "").upper() != "PREPARED":
+                return _reconcile_gemini_app_job(jpath, cur)
+            if cancel_event is not None and cancel_event.is_set():
+                return _set_ga_state(jpath, "CANCELLED", error="cancelled_pre_submit", code="cancelled_pre_submit", pool_busy_retries=retries, auto_retried=False, retry_count=0, upstream_retry_policy="not_dispatched")
             rem_budget = dl - time.monotonic()
             if rem_budget <= 0.0:
                 return _set_ga_state(jpath, "FAILED", code="pre_submit_deadline_exceeded", error="pre_submit_deadline_exceeded", pool_busy_retries=retries, auto_retried=False, retry_count=0, completed_ts=time.time(), upstream_retry_policy="not_dispatched")
@@ -1217,6 +1625,8 @@ def _execute_gemini_app_job(
         req_run["timeout_seconds"] = rem_budget
         req_run["remaining_timeout_s"] = rem_budget
         req_run["timeout_min"] = rem_budget / 60.0
+        req_run["deadline_monotonic"] = dl
+        req_run["deadline_epoch"] = time.time() + rem_budget
         req_run["upstream_retry_policy"] = u_policy
         try:
             out = runner(req_run)
@@ -1235,7 +1645,13 @@ def _execute_gemini_app_job(
         ret_snap = raw_ret_snap if isinstance(raw_ret_snap, str) and raw_ret_snap else ""
         bound_snapshot = req.get("snapshot") or req.get("snapshot_dir")
         is_followup = bool(req.get("conv_id") or req.get("task_id") or req.get("followup_job_id"))
-        if is_followup and bound_snapshot:
+        confirmed_not_dispatched = bool(
+            isinstance(out, dict)
+            and out.get("upstream_retry_policy") == "not_dispatched"
+            and out.get("ok") is not True
+            and target in ("FAILED", "CANCELLED")
+        )
+        if is_followup and bound_snapshot and not confirmed_not_dispatched:
             if not ret_snap or ret_snap != str(bound_snapshot):
                 fields.pop("snapshot", None)
                 fields.pop("result", None)
@@ -1255,7 +1671,7 @@ def _execute_gemini_app_job(
             fields["snapshot"] = ret_snap
         bound_conv = req.get("conv_id")
         ret_conv = out.get("conv_id") if isinstance(out, dict) else None
-        if bound_conv and ret_conv and str(bound_conv) != str(ret_conv):
+        if bound_conv and ret_conv and str(bound_conv) != str(ret_conv) and not confirmed_not_dispatched:
             fields.pop("conv_id", None)
             fields.pop("result", None)
             target = "FAILED"
@@ -1264,14 +1680,14 @@ def _execute_gemini_app_job(
             fields["completed_ts"] = time.time()
         bound_task = req.get("task_id")
         ret_task = out.get("task_id") if isinstance(out, dict) else None
-        if bound_task and ret_task and str(bound_task) != str(ret_task):
+        if bound_task and ret_task and str(bound_task) != str(ret_task) and not confirmed_not_dispatched:
             fields.pop("task_id", None)
             fields.pop("result", None)
             target = "FAILED"
             fields["code"] = "task_id_mismatch"
             fields["error"] = "followup_task_id_mismatch: runner returned task_id different from bound task"
             fields["completed_ts"] = time.time()
-        if target == "SUCCEEDED" and ((bound_conv and not ret_conv) or (bound_task and not ret_task)):
+        if target == "SUCCEEDED" and not confirmed_not_dispatched and ((bound_conv and not ret_conv) or (bound_task and not ret_task)):
             fields.pop("result", None)
             target = "MAYBE_SENT"
             fields["code"] = "missing_bound_id_in_reply"
@@ -1332,6 +1748,7 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None, _platform_name=None):
     ga_mode = "readonly"
     ga_session_hash: Optional[str] = None
     ga_owner = ""
+    ga_model: Optional[str] = None
     conv_id = _s(args, "conv_id") or None
     task_id_arg = _s(args, "task_id") or None
     followup_job_id = _s(args, "job_id") or None
@@ -1358,6 +1775,11 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None, _platform_name=None):
         ga_mode = "readonly" if raw_gam is None or (isinstance(raw_gam, str) and not raw_gam.strip()) else str(raw_gam).strip().lower()
         if ga_mode not in _GEMINI_APP_MODES:
             return None, _json_resp({"ok": False, "error": "invalid_gemini_app_mode", "gemini_app_mode": raw_gam, "allowed": sorted(_GEMINI_APP_MODES)}, is_error=True)[0]
+        if _s(args, "model"):
+            try:
+                ga_model = _validate_ga_model_name(args.get("model"))
+            except ValueError as exc:
+                return None, _json_resp({"ok": False, "error": f"invalid_model: {exc}", "code": "invalid_model", "channel": "gemini-app"}, is_error=True)[0]
         try:
             pool_router.select_execution_plan(prompt=prompt, task_type=tt, files=fl, diff=False, model=_s(args, "model") or None, thinking=_s(args, "thinking") or None, mode="gemini-app", source="mcp_run", cfg=cfg, allow_live_probe=False, platform_name=_platform_name)
         except ValueError as exc:
@@ -1386,7 +1808,7 @@ def _parse_run_args(args, b_mod, ap_mod, ctx=None, _platform_name=None):
         "is_synthetic": bool(args.get("synthetic", False)) or (os.environ.get("AGY_BRIDGE_SYNTHETIC") == "1"),
         "gemini_app_mode": ga_mode, "ga_session_hash": ga_session_hash, "ga_owner": ga_owner,
         "conv_id": conv_id, "task_id": task_id_arg, "followup_job_id": followup_job_id, "allow_upstream_autocontinue": allow_upstream_autocontinue,
-        "ga_timeout_min": ga_timeout_min, "ga_timeout_s": ga_timeout_s if mode_norm == "gemini-app" else None,
+        "ga_timeout_min": ga_timeout_min, "ga_timeout_s": ga_timeout_s if mode_norm == "gemini-app" else None, "ga_model": ga_model,
         "policy_dir": policy_dir, "ga_platform_override": _platform_name, "ap_mod": ap_mod,
     }, None
 
@@ -1491,9 +1913,34 @@ def _has_nonblank_arg(args: Dict[str, Any], key: str) -> bool:
     return not (isinstance(v, str) and not v.strip())
 
 
+def _acquire_ga_drain_lease(ctx: Optional[Dict[str, Any]]) -> Tuple[Any, bool]:
+    c = ctx if isinstance(ctx, dict) else {}
+    explicit = c.get("drain_controller")
+    cands = []
+    if explicit is not None and callable(getattr(explicit, "try_enter", None)) and callable(getattr(explicit, "leave", None)):
+        cands = [explicit]
+    else:
+        for obj in gc.get_objects():
+            if type(obj).__name__ == "DrainController" and callable(getattr(obj, "try_enter", None)) and callable(getattr(obj, "leave", None)):
+                cands.append(obj)
+    if not cands:
+        return None, False
+    for drain in cands:
+        if not getattr(drain, "is_draining", False) and drain.try_enter():
+            return drain, False
+    return None, True
+
+
+def _release_ga_drain_lease(entry: Dict[str, Any]) -> None:
+    drain = entry.pop("drain_lease", None) if isinstance(entry, dict) else None
+    if drain is not None:
+        with contextlib.suppress(Exception):
+            drain.leave()
+
+
 def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
     c = ctx if isinstance(ctx, dict) else (p.get("ctx") if isinstance(p.get("ctx"), dict) else {})
-    b_root = Path(str(c["bridge_root"])).expanduser().resolve() if c.get("bridge_root") else resolve_bridge_root(None)
+    b_root = _resolve_caller_bridge_root(c)
     runner, sd_enabled = _gemini_app_single_dispatch_runner(c, p["cfg"])
     if runner is None or not callable(runner):
         return _json_resp({"ok": False, "error": "single_dispatch_unavailable", "code": "single_dispatch_unavailable", "channel": "gemini-app", "hint": "An injected single-dispatch runner is required; refusing gemini-app dispatch."}, is_error=True)
@@ -1552,7 +1999,8 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
         if active_workers >= max_w:
             return _json_resp({"ok": False, "error": "gemini_app_workers_busy", "code": "gemini_app_workers_busy", "max_workers": max_w}, is_error=True)
         with _ga_jobs_flock(_gemini_app_jobs_dir(b_root)):
-            ferr = _validate_gemini_app_followup(b_root, conv_id=conv_id_arg, task_id=task_id_arg, job_id=job_id_follow, session_hash=shash, owner=owner, ga_mode=ga_mode, project=p.get("project"), snapshot=args.get("snapshot") or args.get("snapshot_id"))
+            explicit_snapshot = args.get("snapshot") if ("snapshot" in args) else args.get("snapshot_id")
+            ferr = _validate_gemini_app_followup(b_root, conv_id=conv_id_arg, task_id=task_id_arg, job_id=job_id_follow, session_hash=shash, owner=owner, ga_mode=ga_mode, project=p.get("project"), snapshot=explicit_snapshot)
             if ferr is not None:
                 return _json_resp({"ok": False, "error": ferr, "code": ferr.split(":")[0], "channel": "gemini-app"}, is_error=True)
             prior_rec = _find_gemini_app_followup_record(b_root, conv_id=conv_id_arg, task_id=task_id_arg, job_id=job_id_follow)
@@ -1560,6 +2008,8 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
                 return _json_resp({"ok": False, "error": "followup_missing_prior_record: prior record unavailable", "code": "followup_missing_prior_record", "channel": "gemini-app"}, is_error=True)
             eff_conv_id = conv_id_arg or (str(prior_rec.get("conv_id")) if prior_rec and prior_rec.get("conv_id") else None)
             eff_task_id = task_id_arg or (str(prior_rec.get("task_id")) if prior_rec and prior_rec.get("task_id") else None)
+            prior_snap = (prior_rec.get("snapshot") or prior_rec.get("snapshot_id")) if isinstance(prior_rec, dict) else None
+            bound_snapshot = str(prior_snap) if (conv_id_arg or task_id_arg or job_id_follow) and prior_snap else None
             if eff_conv_id:
                 holder_jid = _GA_INFLIGHT_CONVS.get(eff_conv_id)
                 if holder_jid and _is_ga_job_live_locked(holder_jid):
@@ -1574,7 +2024,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
             rec: Dict[str, Any] = {
                 "job_id": jid, "channel": "gemini-app", "mode": ga_mode, "session_hash": shash, "owner": owner,
                 "task_id": eff_task_id, "conv_id": eff_conv_id, "project": p.get("project"),
-                "snapshot": (prior_rec.get("snapshot") or prior_rec.get("snapshot_id")) if isinstance(prior_rec, dict) else None,
+                "snapshot": bound_snapshot,
                 "state": "PREPARED", "status": "running", "state_history": ["PREPARED"],
                 "auto_retried": None, "retry_status": "UNKNOWN", "retry_count": 0, "upstream_retry_policy": u_policy,
                 "timeout_seconds": timeout_s_total, "timeout_min": timeout_min_val,
@@ -1589,7 +2039,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
             req = {
                 "job_id": jid, "prompt": p["prompt"], "project_dir": p.get("project"), "channel": "gemini-app",
                 "mode": ga_mode, "session_hash": shash, "owner": owner,
-                "task_id": eff_task_id, "conv_id": eff_conv_id, "snapshot": args.get("snapshot") or args.get("snapshot_id"),
+                "task_id": eff_task_id, "conv_id": eff_conv_id, "snapshot": bound_snapshot, "model": p.get("ga_model"),
                 "timeout_seconds": timeout_s_total, "timeout_min": timeout_min_val,
                 "upstream_retry_policy": u_policy,
             }
@@ -1621,7 +2071,14 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
                         for ck in [ck for ck, cj in _GA_INFLIGHT_CONVS.items() if cj == jid]:
                             _GA_INFLIGHT_CONVS.pop(ck, None)
                     entry["event"].set()
+                    _release_ga_drain_lease(entry)
 
+            drain_lease, drain_busy = _acquire_ga_drain_lease(c)
+            if drain_busy:
+                _set_ga_state_unlocked(jpath, "FAILED", code="worker_draining", error="worker_draining: worker is draining for upgrade", auto_retried=False, retry_count=0, completed_ts=time.time(), upstream_retry_policy="not_dispatched")
+                return _json_resp({"ok": False, "error": "worker_draining", "code": "worker_draining", "channel": "gemini-app"}, is_error=True)
+            if drain_lease is not None:
+                entry["drain_lease"] = drain_lease
             t = threading.Thread(target=_worker, daemon=True, name=f"agy-ga-{jid[-8:]}")
             _GA_LIVE_JOBS[jid] = entry
             _GA_THREADS[jid] = t
@@ -1636,6 +2093,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
                     _GA_INFLIGHT_CONVS.pop(ck, None)
                 with contextlib.suppress(Exception):
                     _set_ga_state_unlocked(jpath, "FAILED", code="worker_start_failed", error=f"worker_start_failed: {type(exc).__name__}", auto_retried=False, retry_count=0, completed_ts=time.time(), upstream_retry_policy="not_dispatched")
+                _release_ga_drain_lease(entry)
                 return _json_resp({"ok": False, "error": "worker_start_failed", "code": "worker_start_failed"}, is_error=True)
 
     if bool(args.get("background", False)):
@@ -1894,6 +2352,55 @@ def _handle_run_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None,
     _log_correlation(fst, task_id=str(tid) if tid else None, channel=str(ch) if ch else None, used_model=str(um) if um else None, elapsed_ms=ems, reingest_saved_tokens_est=eff_tok, note=str(res.get("error") or ""), extra={"slot_id": _opt_int(res.get("slot_id")), "queue_wait_ms": _opt_int(res.get("queue_wait_ms"), True), "pool": str(res["pool"]) if res.get("pool") else None, "account_index": _opt_int(res.get("account_index")), "cascade_hops": _opt_int(res.get("cascade_hops")), "preset": p["preset"]})
     return _fmt_md(f"[agy-bridge] task_id={tid} channel={ch} model={um} thinking={p['thinking']} elapsed_ms={ems}", rp, body, res), False
 
+def _record_batch_consume_events(jobs_map: Dict[str, Any]) -> None:
+    for cjid, crec in jobs_map.items():
+        if isinstance(crec, dict) and crec.get("channel") != "gemini-app" and crec.get("ok") and crec.get("task_id"):
+            _record_consume_event_mcp(
+                task_id=str(crec.get("task_id") or cjid), task_type=str(crec.get("task_type") or ""),
+                channel=str(crec.get("channel") or ""), web_model=str(crec.get("model") or ""),
+                thinking_level=str(crec.get("thinking") or ""), session_hash=crec.get("session_hash"),
+                root_session_hash=crec.get("root_session_hash"), agy_session_id=crec.get("agy_session_id"),
+                artifact_content_sha256=crec.get("artifact_content_sha256"), source=crec.get("source"),
+                caller_kind=crec.get("caller_kind"), bridge_root=crec.get("bridge_root"),
+            )
+
+
+def _wait_mixed_ga_jobs_batch(clean_ids: list, wm: str, args: Dict[str, Any], b_root_j: Path, ctx_j: Dict[str, Any], autopilot: Any, ga_ids: set) -> Tuple[str, bool]:
+    inc = bool(args.get("include_full_text", False))
+    raw_w = args.get("wait_seconds") if _has_nonblank_arg(args, "wait_seconds") else args.get("timeout_seconds")
+    tmo = _clamp_gemini_app_wait_seconds(raw_w, default=120.0)
+    dl = time.monotonic() + tmo
+    term_legacy = getattr(autopilot, "_TERMINAL_JOB_STATUSES", frozenset({"done", "error", "cancelled", "failed", "not_found"}))
+    cev = ctx_j.get("cancel_event") if isinstance(ctx_j, dict) else None
+    has_cev = cev is not None and hasattr(cev, "is_set")
+    while True:
+        snaps: Dict[str, Any] = {}
+        done_ids, pend_ids = [], []
+        for jid in clean_ids:
+            if jid in ga_ids:
+                cur = _reconcile_gemini_app_job(_gemini_app_job_path(b_root_j, jid))
+                if cur:
+                    entry, _is_err = _ga_response_from_record(cur)
+                    entry["job"] = _ga_job_allowlist(cur)
+                    is_done = str(cur.get("state") or "").upper() in _GEMINI_APP_TERMINAL_STATES
+                else:
+                    entry = {"job_id": jid, "channel": "gemini-app", "status": "not_found", "ok": False}
+                    is_done = True
+            else:
+                entry = _call_with_ctx_env(ctx_j, autopilot.get_job, jid, include_result=inc) or {"job_id": jid, "status": "not_found", "ok": False}
+                is_done = str(entry.get("status") or "unknown") in term_legacy if isinstance(entry, dict) else True
+            snaps[jid] = entry
+            (done_ids if is_done else pend_ids).append(jid)
+        satisfied = (wm == "any" and bool(done_ids)) or (wm == "all" and not pend_ids)
+        rem = dl - time.monotonic()
+        if satisfied or rem <= 0.0:
+            _record_batch_consume_events(snaps)
+            return _json_resp({"ok": True, "wait_mode": wm, "timed_out": not satisfied, "completed_ids": done_ids, "pending_ids": pend_ids, "jobs": snaps})
+        if has_cev and cev.is_set():
+            return _json_resp({"ok": False, "cancelled": True, "error": "Wait cancelled by notifications/cancelled", "completed_ids": done_ids, "pending_ids": pend_ids, "jobs": snaps}, is_error=True)
+        time.sleep(min(0.05, rem))
+
+
 def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> Tuple[str, bool]:
     import autopilot
     for forged_k in ("bridge_root", "owner"):
@@ -1902,14 +2409,14 @@ def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             return _json_resp({"ok": False, "error": f"{code}: {forged_k} cannot be supplied by caller", "code": code}, is_error=True)
     act = _s(args, "action", "list").lower()
     ctx_j = ctx if isinstance(ctx, dict) and ctx else (getattr(_DISPATCH_CTX, "current", None) or {})
-    b_root_j = Path(str(ctx_j["bridge_root"])).expanduser().resolve() if isinstance(ctx_j, dict) and ctx_j.get("bridge_root") else resolve_bridge_root(None)
+    b_root_j = _resolve_caller_bridge_root(ctx_j)
     if act == "wait" and _has_nonblank_arg(args, "wait_seconds") and _has_nonblank_arg(args, "timeout_seconds"):
         return _json_resp({"ok": False, "error": "conflicting_timeout: pass either timeout_seconds or wait_seconds, not both", "code": "conflicting_timeout"}, is_error=True)
     if act == "list":
         lim = max(1, min(100, int(args.get("limit") or 20)))
         sf = args.get("status_filter") or None
         ga_list = _list_gemini_app_job_rows(b_root_j, _s(args, "prefix"), ctx=ctx_j, status_filter=sf)
-        jobs = autopilot.list_jobs(limit=lim, status_filter=sf, prefix=_s(args, "prefix") or None)
+        jobs = _call_with_ctx_env(ctx_j, autopilot.list_jobs, limit=lim, status_filter=sf, prefix=_s(args, "prefix") or None)
         combined = list(ga_list) + list(jobs or [])
         if sf:
             sf_s = str(sf).strip().lower()
@@ -1923,44 +2430,51 @@ def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             return ga_hit
     if act == "handoff":
         import bridge
-        ctx = getattr(_DISPATCH_CTX, "current", None) or {}
-        return _json_resp(bridge.cmd_handoff(argparse.Namespace(bridge_root=None, remote=None, no_sync=True, from_brain=_s(args, "from_brain", "latest"), project=_s(args, "project") or (str(ctx["cwd"]) if ctx.get("cwd") else None), max_kb=16, brain_turns=6, out=_s(args, "out_path") or None, synthetic=False)))
+        return _json_resp(_call_with_ctx_env(ctx_j, bridge.cmd_handoff, argparse.Namespace(bridge_root=None, remote=None, no_sync=True, from_brain=_s(args, "from_brain", "latest"), project=_s(args, "project") or (str(ctx_j["cwd"]) if ctx_j.get("cwd") else None), max_kb=16, brain_turns=6, out=_s(args, "out_path") or None, synthetic=False)))
     if act == "wait" and isinstance(jids := args.get("job_ids"), list) and jids:
         wm = _s(args, "wait_mode", "all").lower()
-        mr = autopilot.wait_jobs([str(x) for x in jids], wait_mode=wm if wm in ("any", "all") else "all", timeout_s=_cap_mcp_wait_seconds(args.get("timeout_seconds")), include_full_text=bool(args.get("include_full_text", False)))
+        wm = wm if wm in ("any", "all") else "all"
+        clean_ids = list(dict.fromkeys(x.strip() for x in jids if isinstance(x, str) and x.strip()))
+        if not clean_ids:
+            return _json_resp({"ok": False, "error": "job_ids must contain non-empty job ID strings", "code": "invalid_job_ids"}, is_error=True)
+        owner, shash = _ga_caller_identity(ctx_j)
+        ga_ids = set()
+        for cid in clean_ids:
+            jpath_c = _gemini_app_job_path(b_root_j, cid)
+            rec_c = _read_json_file(jpath_c) if jpath_c.is_file() else None
+            if isinstance(rec_c, dict) and rec_c.get("channel") == "gemini-app":
+                if rec_c.get("owner") != owner or rec_c.get("session_hash") != shash:
+                    return _json_resp({"ok": False, "error": "job_forbidden: owner/session mismatch for gemini-app job", "code": "job_forbidden", "job_id": cid}, is_error=True)
+                ga_ids.add(cid)
+        if ga_ids:
+            return _wait_mixed_ga_jobs_batch(clean_ids, wm, args, b_root_j, ctx_j, autopilot, ga_ids)
+        mr = _call_with_ctx_env(ctx_j, autopilot.wait_jobs, [str(x) for x in jids], wait_mode=wm, timeout_s=_cap_mcp_wait_seconds(args.get("timeout_seconds")), include_full_text=bool(args.get("include_full_text", False)))
         if isinstance(mr, dict) and mr.get("ok") and isinstance(mr.get("jobs"), dict):
-            for cjid, crec in mr["jobs"].items():
-                if isinstance(crec, dict) and crec.get("ok") and crec.get("task_id"):
-                    _record_consume_event_mcp(
-                        task_id=str(crec.get("task_id") or cjid), task_type=str(crec.get("task_type") or ""),
-                        channel=str(crec.get("channel") or ""), web_model=str(crec.get("model") or ""),
-                        thinking_level=str(crec.get("thinking") or ""), session_hash=crec.get("session_hash"),
-                        root_session_hash=crec.get("root_session_hash"), agy_session_id=crec.get("agy_session_id"),
-                        artifact_content_sha256=crec.get("artifact_content_sha256"), source=crec.get("source"),
-                        caller_kind=crec.get("caller_kind"), bridge_root=crec.get("bridge_root"),
-                    )
+            _record_batch_consume_events(mr["jobs"])
         return _json_resp(mr, not bool(mr.get("ok")))
     if not (jid := _s(args, "job_id")):
         return _fmt_err(f"Missing required parameter 'job_id' for action='{act}'", "Pass job_id='...' or call jobs(action='list')."), True
     inc = bool(args.get("include_full_text", False))
     if act == "status":
-        return _json_resp({"ok": True, "job": job}) if (job := autopilot.get_job(jid, include_result=inc)) is not None else (_fmt_err(f"Job not found: {jid}", "Call jobs(action='list') to inspect active and recent job IDs."), True)
+        return _json_resp({"ok": True, "job": job}) if (job := _call_with_ctx_env(ctx_j, autopilot.get_job, jid, include_result=inc)) is not None else (_fmt_err(f"Job not found: {jid}", "Call jobs(action='list') to inspect active and recent job IDs."), True)
     if act == "cancel":
-        return _json_resp(res := autopilot.cancel_job(jid), not bool(res.get("ok")))
+        return _json_resp(res := _call_with_ctx_env(ctx_j, autopilot.cancel_job, jid), not bool(res.get("ok")))
     if act != "wait":
         return _fmt_err(f"Unknown jobs action: {act!r}", "Valid actions: list, status, wait, cancel, handoff."), True
     has_ws_arg = _has_nonblank_arg(args, "wait_seconds")
     tmo = _clamp_gemini_app_wait_seconds(args.get("wait_seconds"), default=120.0) if has_ws_arg else _cap_mcp_wait_seconds(args.get("timeout_seconds"))
-    cev = (getattr(_DISPATCH_CTX, "current", None) or {}).get("cancel_event")
+    cev = ctx_j.get("cancel_event") if isinstance(ctx_j, dict) else None
+    if cev is None:
+        cev = (getattr(_DISPATCH_CTX, "current", None) or {}).get("cancel_event")
     if cev is not None and hasattr(cev, "is_set"):
         dl, res = time.monotonic() + max(0.01, tmo), {"ok": True, "timed_out": True, "status": "running"}
         while not cev.is_set() and (rem := dl - time.monotonic()) > 0:
-            if not (isinstance(res := _wait_job_budget(autopilot, jid, min(0.25, rem), include_full_text=inc), dict) and res.get("timed_out") and res.get("status") in ("queued", "running")):
+            if not (isinstance(res := _call_with_ctx_env(ctx_j, _wait_job_budget, autopilot, jid, min(0.25, rem), include_full_text=inc), dict) and res.get("timed_out") and res.get("status") in ("queued", "running")):
                 break
         if cev.is_set():
             return _json_resp({"ok": False, "cancelled": True, "job_id": jid, "error": "Wait cancelled by notifications/cancelled"}, True)
     else:
-        res = _call_supported(autopilot.wait_job, {"job_id": jid, "timeout_s": tmo}, {"include_full_text": True}) if inc else autopilot.wait_job(jid, timeout_s=tmo)
+        res = _call_with_ctx_env(ctx_j, lambda: _call_supported(autopilot.wait_job, {"job_id": jid, "timeout_s": tmo}, {"include_full_text": True}) if inc else autopilot.wait_job(jid, timeout_s=tmo))
     if isinstance(res, dict):
         res = _ensure_chat_url(autopilot, jid, res)
     if isinstance(res, dict) and res.get("timed_out") is True and res.get("status") in ("queued", "running"):
@@ -1974,7 +2488,8 @@ def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
             artifact_content_sha256=res.get("artifact_content_sha256"), source=res.get("source"),
             caller_kind=res.get("caller_kind"), bridge_root=res.get("bridge_root"),
         )
-        body, cmeta = _compact_reingest_body(autopilot, res["result_text"], str(res.get("result_path")) if res.get("result_path") else None, autopilot.load_autopilot_config(), include_full_text=inc)
+        cfg_c = _call_with_ctx_env(ctx_j, autopilot.load_autopilot_config)
+        body, cmeta = _compact_reingest_body(autopilot, res["result_text"], str(res.get("result_path")) if res.get("result_path") else None, cfg_c, include_full_text=inc)
         rh = {**res, "reingest_saved_chars": res.get("reingest_saved_chars") or (cmeta.get("saved_chars") if cmeta else None)}
         return _fmt_md(f"[agy-bridge autopilot job={jid}] status=done channel={res.get('channel')} model={res.get('model')} thinking={res.get('thinking')} elapsed_ms={res.get('elapsed_ms')}", res.get("result_path"), body, rh, False), False
     return _json_resp(res, not bool(res.get("ok")))
@@ -2339,7 +2854,7 @@ def handle_jsonrpc_message(msg: Any) -> Optional[Dict[str, Any]]:
         return _rpc_err(rid, -32602, f"Invalid params: arguments for '{name}' must be an object")
     try:
         ctx = getattr(_DISPATCH_CTX, "current", None) or {}
-        use_ctx = name in ("autopilot", "usage") or (name == "jobs" and _s(targs, "action", "list").lower() != "wait")
+        use_ctx = name in ("autopilot", "usage")
         with (_scoped_ctx_env(ctx) if use_ctx else contextlib.nullcontext()), _isolate_stdout():
             text, is_err = handler(targs, ctx=ctx) if name in ("run", "jobs") else handler(targs)
         return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": _fmt_err(str(text)) if is_err else str(text)}], "isError": bool(is_err)}}
@@ -2418,6 +2933,17 @@ def shutdown_gemini_app_workers(timeout_s: float = 5.0) -> Dict[str, Any]:
     alive_ga = sum(1 for t in ga_set if t.is_alive())
     all_tracked = [t for t in dict.fromkeys(t for t in all_threads + health_threads + final_ga_threads + final_hp_threads + ([final_kw_thread] if final_kw_thread is not None else []) if t is not None and t is not threading.current_thread()) if t.is_alive()]
     return {"ok": not all_tracked, "active_workers": alive_ga}
+
+
+def _ga_atexit_drain() -> None:
+    with contextlib.suppress(Exception):
+        with _GA_LOCK:
+            has_live = any(isinstance(e, dict) and not e.get("done", True) for e in _GA_LIVE_JOBS.values()) or any(t.is_alive() for t in _GA_THREADS.values())
+        if has_live:
+            shutdown_gemini_app_workers(timeout_s=10.0)
+
+
+atexit.register(_ga_atexit_drain)
 
 
 def serve_stdio(in_stream: Optional[BinaryIO] = None, out_stream: Optional[BinaryIO] = None) -> int:
