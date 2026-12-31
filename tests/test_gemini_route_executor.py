@@ -367,7 +367,10 @@ class RouteExecutorPr99FixTests(unittest.TestCase):
             gem_url=url,
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(res["argv"], ["agy-bridge", "run", "--gem-url", url, "review my code"])
+        self.assertEqual(res["argv"], [
+            "agy-bridge", "run", "--no-cache", "--mode", "ego-browser",
+            "--gem-url", url, "review my code",
+        ])
         self.assertNotIn("gems", res["argv"])
         self.assertEqual(runner.call_count, 1)
 
@@ -377,6 +380,58 @@ class RouteExecutorPr99FixTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["code"], "invalid_gem_url")
         self.assertEqual(runner.call_count, 1)
+
+    def test_ordinary_chat_urls_rejected_before_spawning_bridge(self):
+        bad_urls = (
+            "https://gemini.google.com/app",
+            "https://gemini.google.com/app/conv123",
+            "https://gemini.google.com/u/3/app",
+            "https://gemini.google.com/u/3/app/conv99",
+            "https://gemini.google.com/",
+            "https://gemini.google.com/gem/",
+            "http://gemini.google.com/gem/example123",
+            "https://evil.example.com/gem/example123",
+            "https://gemini.google.com.evil.example.com/gem/example123",
+        )
+        for feature in ("gem", "gems"):
+            for bad_url in bad_urls:
+                with self.subTest(feature=feature, gem_url=bad_url):
+                    runner = mock.Mock(return_value=_completed([], 0, stdout="should not run"))
+                    for execute_flag in (False, True):
+                        res = route_executor.execute_route(
+                            feature, prompt="hello", execute=execute_flag,
+                            runner=runner, gem_url=bad_url,
+                        )
+                        self.assertFalse(res["ok"])
+                        self.assertEqual(res["code"], "invalid_gem_url")
+                        self.assertFalse(res["executed"])
+                        self.assertEqual(res["argv"], [])
+                        self.assertEqual(res["attempts"], 0)
+                    runner.assert_not_called()
+
+    def test_gem_requests_disable_cache_and_require_browser_mode_never_bundle(self):
+        for feature in ("gem", "gems"):
+            for url in (
+                "https://gemini.google.com/gem/example123",
+                "https://gemini.google.com/u/1/gem/mygem",
+                "https://gemini.google.com/gem/AbC_9-0/edit",
+            ):
+                with self.subTest(feature=feature, gem_url=url):
+                    runner = mock.Mock(return_value=_completed([], 0, stdout="gem reply"))
+                    res = route_executor.execute_route(
+                        feature, prompt="review", execute=True,
+                        runner=runner, which=lambda name: None, gem_url=url,
+                    )
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["executed"])
+                    argv = res["argv"]
+                    self.assertIn("--no-cache", argv)
+                    self.assertIn("--mode", argv)
+                    self.assertEqual(argv[argv.index("--mode") + 1], "ego-browser")
+                    self.assertNotIn("bundle", argv)
+                    self.assertEqual(argv[argv.index("--gem-url") + 1], url)
+                    called_argv = runner.call_args.args[0]
+                    self.assertEqual(called_argv, argv)
 
     def test_scheduled_planner_only_never_passes_prompt_as_action(self):
         for feature in ("scheduled", "schedule"):

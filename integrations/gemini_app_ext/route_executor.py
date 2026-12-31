@@ -18,7 +18,6 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
-from urllib.parse import urlparse
 
 try:
     import tomllib
@@ -90,6 +89,7 @@ _AIRGAP_KEY_RE = re.compile(r"^\s*airgap\s*=", re.I | re.M)
 _AIRGAP_TIER_RE = re.compile(r"^\s*tier\s*=\s*['\"]airgap['\"]", re.I | re.M)
 
 ROUTE_EXECUTOR_SCHEMA = "gemini_l4_route_executor/1"
+_GEM_URL_RE = re.compile(r"https://gemini\.google\.com/(?:u/\d+/)?gem/[A-Za-z0-9_-]+(?:/.*)?")
 
 
 def _classify_feature(feature: str) -> Dict[str, str]:
@@ -110,11 +110,7 @@ def _classify_feature(feature: str) -> Dict[str, str]:
 def _is_valid_gem_url(gem_url: Optional[str]) -> bool:
     if not isinstance(gem_url, str) or not gem_url.strip():
         return False
-    try:
-        parsed = urlparse(gem_url.strip())
-    except ValueError:
-        return False
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    return _GEM_URL_RE.fullmatch(gem_url.strip()) is not None
 
 
 def _build_argv(
@@ -137,7 +133,10 @@ def _build_argv(
         if feature == "canvas":
             return [binary, "run", "--tool-mode", "canvas", text]
         if feature in ("gem", "gems") and _is_valid_gem_url(gem_url):
-            argv = [binary, "run", "--gem-url", str(gem_url).strip()]
+            argv = [
+                binary, "run", "--no-cache", "--mode", "ego-browser",
+                "--gem-url", str(gem_url).strip(),
+            ]
             return argv + ([text] if text else [])
     return []
 
@@ -298,7 +297,8 @@ def plan_route(
                 return _base_result(
                     info,
                     "invalid_gem_url",
-                    "Explicit gem_url must be an http(s) URL with a non-empty host",
+                    "Explicit gem_url must be an HTTPS gemini.google.com Gem URL "
+                    "(https://gemini.google.com/gem/<id> or /u/<n>/gem/<id>), not an ordinary chat URL",
                 )
         else:
             out = _base_result(info, code, hint)
