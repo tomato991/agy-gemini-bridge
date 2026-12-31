@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -282,11 +283,35 @@ def load_state(state_dir: Any = None, state_path: Any = None) -> Optional[Dict[s
     return data
 
 
+_LOCK_LOCAL = threading.local()
+
+
 @contextlib.contextmanager
 def _exclusive_state_lock(state_dir: str):
-    """Hold an exclusive flock on a 0600 lockfile inside state_dir."""
+    """Hold an exclusive flock on a 0600 lockfile inside state_dir.
+
+    Re-entrant within the same thread for the same lockfile so locked inner
+    helpers can call ``_transition`` without self-deadlocking on ``flock``.
+    """
     lock_path = os.path.join(state_dir, LOCK_FILENAME)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    held = getattr(_LOCK_LOCAL, "held", None)
+    if held is None:
+        held = {}
+        _LOCK_LOCAL.held = held
+    entry = held.get(lock_path)
+    if entry is not None:
+        entry[1] += 1
+        try:
+            yield
+        finally:
+            entry[1] -= 1
+        return
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     fd = os.open(lock_path, flags, STATE_FILE_MODE)
     try:
         os.fchmod(fd, STATE_FILE_MODE)
@@ -294,7 +319,11 @@ def _exclusive_state_lock(state_dir: str):
         if not stat.S_ISREG(fst.st_mode):
             raise OSError("dispatch lockfile is not a regular file")
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        held[lock_path] = [fd, 1]
+        try:
+            yield
+        finally:
+            held.pop(lock_path, None)
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -329,16 +358,24 @@ def _transition(
     code: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    cur = str(state.get("status") or "")
-    if new_status != cur and new_status not in _ALLOWED_TRANSITIONS.get(cur, frozenset()):
-        raise ValueError("invalid state transition: {} -> {}".format(cur, new_status))
-    state["status"] = new_status
-    if code is not None:
-        state["code"] = code
-    if extra:
-        state.update(extra)
-    state["ok"] = state["status"] in ("SUCCEEDED", "RUNNING", "SENT")
-    return _persist_state(state, path)
+    with _exclusive_state_lock(str(path.parent)):
+        fresh, fresh_err = _read_state_file(path)
+        if fresh_err is None and fresh is not None:
+            for key in ("status", "code", "ok", "history", "state_history"):
+                if key in fresh:
+                    state[key] = fresh[key]
+                elif key in state:
+                    del state[key]
+        cur = str(state.get("status") or "")
+        if new_status != cur and new_status not in _ALLOWED_TRANSITIONS.get(cur, frozenset()):
+            raise ValueError("invalid state transition: {} -> {}".format(cur, new_status))
+        state["status"] = new_status
+        if code is not None:
+            state["code"] = code
+        if extra:
+            state.update(extra)
+        state["ok"] = state["status"] in ("SUCCEEDED", "RUNNING", "SENT")
+        return _persist_state(state, path)
 
 
 def _read_safe_file(path: Any, max_bytes: int) -> Tuple[Optional[str], Optional[Dict[str, Any]], bool]:
@@ -860,13 +897,17 @@ def dispatch_task(
 
     target = _locate_state_path(state_dir=s_dir, state_path=state_path) or (Path(s_dir) / STATE_FILENAME)
     prep_err: Optional[Dict[str, Any]] = None
+    corrupt_err: Optional[str] = None
     tid = ""
     task_dir = ""
     result_path = ""
     try:
         with _exclusive_state_lock(s_dir):
-            existing = load_state(state_dir=s_dir, state_path=target)
-            if existing is None:
+            target_existed = os.path.lexists(str(target))
+            existing, load_err = _read_state_file(target)
+            if existing is None and target_existed:
+                corrupt_err = load_err or "unreadable state.json"
+            elif existing is None:
                 tid, task_dir, result_path, prep_err = _prepare_handoff_dir(
                     snap, brief_abs, brief_text, task_id
                 )
@@ -904,6 +945,18 @@ def dispatch_task(
             "status": "BLOCKED",
             "code": "state_lock_failed",
             "error": str(exc),
+            "dispatch_attempts": 0,
+            "auto_retried": False,
+        }
+
+    if corrupt_err is not None:
+        return {
+            "ok": False,
+            "status": "MAYBE_SENT",
+            "code": "corrupt_state",
+            "error": corrupt_err,
+            "state_file": str(target),
+            "state_dir": s_dir,
             "dispatch_attempts": 0,
             "auto_retried": False,
         }
@@ -1097,38 +1150,57 @@ def observe_task(
     if cur_status in TERMINAL_STATUSES:
         return _public_result(state)
 
+    def _refresh_locked(current: Dict[str, Any]) -> Dict[str, Any]:
+        fresh, fresh_err = _read_state_file(path)
+        if fresh_err is None and fresh is not None:
+            merged = dict(fresh)
+            for key, value in current.items():
+                if key not in ("status", "code", "ok", "history", "state_history"):
+                    merged[key] = value
+            return merged
+        return dict(current)
+
     text, res_err, res_path = _check_result(state)
     if res_err is not None:
-        if cur_status in ("SENT", "RUNNING"):
-            if cur_status == "SENT":
-                state = _transition(state, "RUNNING", path, code="running")
-            state = _transition(
-                state,
-                "FAILED",
-                path,
-                code="unsafe_result_file",
-                extra={"reason": res_err.get("reason"), "violations": [res_err]},
-            )
-        else:
-            state = _public_result(
-                state,
-                code="unsafe_result_file",
-                reason=res_err.get("reason"),
-                violations=[res_err],
-            )
-        return _public_result(state)
+        with _exclusive_state_lock(str(path.parent)):
+            state = _refresh_locked(state)
+            cur_status = str(state.get("status") or "")
+            if cur_status in ("SENT", "RUNNING"):
+                if cur_status == "SENT":
+                    state = _transition(state, "RUNNING", path, code="running")
+                state = _transition(
+                    state,
+                    "FAILED",
+                    path,
+                    code="unsafe_result_file",
+                    extra={"reason": res_err.get("reason"), "violations": [res_err]},
+                )
+            else:
+                state = _public_result(
+                    state,
+                    code="unsafe_result_file",
+                    reason=res_err.get("reason"),
+                    violations=[res_err],
+                )
+            return _public_result(state)
 
     if text is not None:
         state["result_path"] = res_path
         if _is_done_text(text):
             state["result_text"] = text
-            if cur_status == "PREPARED":
-                state = _transition(state, "SENT", path, code="sent")
-                state = _transition(state, "RUNNING", path, code="running")
-            elif cur_status == "SENT":
-                state = _transition(state, "RUNNING", path, code="running")
-            state = _transition(state, "SUCCEEDED", path, code="ok", extra={"result_path": res_path})
-            return _public_result(state)
+            with _exclusive_state_lock(str(path.parent)):
+                state = _refresh_locked(state)
+                cur_status = str(state.get("status") or "")
+                if cur_status == "PREPARED":
+                    state = _transition(state, "SENT", path, code="sent")
+                    state = _transition(state, "RUNNING", path, code="running")
+                elif cur_status == "SENT":
+                    state = _transition(state, "RUNNING", path, code="running")
+                if state.get("status") in ("SENT", "RUNNING", "MAYBE_SENT"):
+                    state = _transition(
+                        state, "SUCCEEDED", path, code="ok", extra={"result_path": res_path}
+                    )
+                return _public_result(state)
         state["result_last_done"] = False
 
     resolved_conv_id = str(state.get("conv_id") or "").strip()
@@ -1152,28 +1224,31 @@ def observe_task(
             }
             state["conv_status_checked_at"] = round(_now(), 4)
 
-    if cur_status in ("SENT", "RUNNING"):
-        conv_active = bool(cs_ran and cs_rc == 0 and cs_data.get("in_progress") is True)
-        if conv_active and cur_status == "SENT":
-            state = _transition(state, "RUNNING", path, code="running")
-            cur_status = "RUNNING"
-        stopped = bool(
-            cs_ran
-            and cs_rc == 0
-            and cs_data.get("ok", True) is not False
-            and _conv_is_stopped(cs_data, int(cs_rc))
-        )
-        if stopped:
-            if cur_status == "SENT":
+    with _exclusive_state_lock(str(path.parent)):
+        state = _refresh_locked(state)
+        cur_status = str(state.get("status") or "")
+        if cur_status in ("SENT", "RUNNING"):
+            conv_active = bool(cs_ran and cs_rc == 0 and cs_data.get("in_progress") is True)
+            if conv_active and cur_status == "SENT":
                 state = _transition(state, "RUNNING", path, code="running")
-            state = _transition(
-                state,
-                "FAILED",
-                path,
-                code="stopped_without_done",
-                extra={"result_path": res_path or state.get("result_path", "")},
+                cur_status = "RUNNING"
+            stopped = bool(
+                cs_ran
+                and cs_rc == 0
+                and cs_data.get("ok", True) is not False
+                and _conv_is_stopped(cs_data, int(cs_rc))
             )
-            return _public_result(state)
+            if stopped:
+                if cur_status == "SENT":
+                    state = _transition(state, "RUNNING", path, code="running")
+                state = _transition(
+                    state,
+                    "FAILED",
+                    path,
+                    code="stopped_without_done",
+                    extra={"result_path": res_path or state.get("result_path", "")},
+                )
+                return _public_result(state)
 
     return _public_result(state)
 

@@ -682,6 +682,137 @@ class SingleDispatchTests(unittest.TestCase):
         self.assertFalse(observed["auto_retried"])
         self.assertEqual(runner.calls, [])
 
+    def test_corrupt_state_json_blocks_redispatch_fail_closed(self):
+        inner_runner = _FakeRunner()
+        dispatch_call_count = 0
+
+        def wrapped_runner(cmd, **kwargs):
+            nonlocal dispatch_call_count
+            if len(cmd) > 1 and cmd[1] == "dispatch":
+                dispatch_call_count += 1
+            return inner_runner(cmd, **kwargs)
+
+        for label, raw_payload in (
+            ("bad_json", b'{"status": "RUNNING", broken'),
+            ("non_object_json", b"[1, 2, 3]\n"),
+        ):
+            with self.subTest(case=label):
+                sdir = self.state_dir / label
+                sdir.mkdir(parents=True, mode=0o700)
+                state_file = sdir / sd.STATE_FILENAME
+                state_file.write_bytes(raw_payload)
+                os.chmod(str(state_file), 0o600)
+
+                out = sd.dispatch_task(
+                    snapshot_dir=self.snap,
+                    brief_path=self.brief,
+                    state_dir=sdir,
+                    helper_bin=self.helper_bin,
+                    runner=wrapped_runner,
+                )
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["status"], "MAYBE_SENT")
+                self.assertEqual(out["code"], "corrupt_state")
+                self.assertEqual(out["dispatch_attempts"], 0)
+                self.assertEqual(dispatch_call_count, 0)
+                self.assertEqual(inner_runner.dispatch_count, 0)
+                self.assertEqual(state_file.read_bytes(), raw_payload)
+
+        # Existing symlink at state.json is unreadable as a safe state file: fail closed too.
+        link_sdir = self.state_dir / "symlink_state"
+        link_sdir.mkdir(parents=True, mode=0o700)
+        decoy = self.base / "decoy-state.json"
+        decoy.write_text('{"status": "RUNNING"}', encoding="utf-8")
+        os.symlink(str(decoy), str(link_sdir / sd.STATE_FILENAME))
+        out_link = sd.dispatch_task(
+            snapshot_dir=self.snap,
+            brief_path=self.brief,
+            state_dir=link_sdir,
+            helper_bin=self.helper_bin,
+            runner=wrapped_runner,
+        )
+        self.assertEqual(out_link["status"], "MAYBE_SENT")
+        self.assertEqual(out_link["code"], "corrupt_state")
+        self.assertEqual(out_link["dispatch_attempts"], 0)
+        self.assertEqual(dispatch_call_count, 0)
+
+    def test_lockfile_open_uses_o_cloexec_and_lock_is_reentrant(self):
+        real_open = os.open
+        seen_flags = []
+
+        def recording_open(path, flags, *args, **kwargs):
+            if os.path.basename(str(path)) == sd.LOCK_FILENAME:
+                seen_flags.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=recording_open):
+            self.state_dir.mkdir(mode=0o700)
+            sdir = str(self.state_dir)
+            with sd._exclusive_state_lock(sdir):
+                with sd._exclusive_state_lock(sdir):
+                    pass
+                lock_path = os.path.join(sdir, sd.LOCK_FILENAME)
+                # Direct write inside the lock must not deadlock either.
+                sd._persist_state(
+                    {"status": "PREPARED", "history": []}, Path(sdir) / sd.STATE_FILENAME
+                )
+
+        self.assertTrue(seen_flags)
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        if cloexec:
+            for fl in seen_flags:
+                self.assertTrue(fl & cloexec)
+        self.assertTrue(os.path.isfile(os.path.join(sdir, sd.LOCK_FILENAME)))
+
+    def test_concurrent_transitions_and_observers_keep_valid_locked_state(self):
+        runner = _FakeRunner()
+        first = sd.dispatch_task(
+            snapshot_dir=self.snap,
+            brief_path=self.brief,
+            state_dir=self.state_dir,
+            helper_bin=self.helper_bin,
+            runner=runner,
+            check_conv_status=False,
+        )
+        self.assertEqual(first["status"], "RUNNING")
+        path = self.state_dir / sd.STATE_FILENAME
+        sdir = str(self.state_dir)
+
+        def transition_worker(idx):
+            with sd._exclusive_state_lock(sdir):
+                cur = sd.load_state(state_dir=sdir)
+                self.assertIsNotNone(cur)
+                if cur.get("code") == "running":
+                    sd._transition(
+                        cur,
+                        "RUNNING",
+                        path,
+                        code="running",
+                        extra={"worker_marker": idx},
+                    )
+            return True
+
+        def observe_worker(_idx):
+            out = sd.observe_task(
+                state_dir=sdir,
+                helper_bin=self.helper_bin,
+                runner=runner,
+                check_conv_status=False,
+            )
+            return out.get("status") in sd.ALL_STATUSES
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(transition_worker, i) for i in range(24)]
+            futs += [pool.submit(observe_worker, i) for i in range(12)]
+            for fut in futs:
+                self.assertTrue(fut.result(timeout=15))
+
+        on_disk = self._state_on_disk()
+        self.assertEqual(on_disk["status"], "RUNNING")
+        self.assertIsInstance(on_disk["history"], list)
+        self.assertEqual(on_disk["history"], ["PREPARED", "SENT", "RUNNING"])
+        self.assertEqual(runner.dispatch_count, 1)
+
     @staticmethod
     def _read_json_at(directory):
         return json.loads((Path(directory) / sd.STATE_FILENAME).read_text(encoding="utf-8"))
