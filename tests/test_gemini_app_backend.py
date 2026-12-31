@@ -2,11 +2,13 @@
 """Unit and negative-control tests for gemini_app_backend (PR-1 foundation)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -343,7 +345,9 @@ class TestGeminiAppBackend(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertIn("+line2", res["unified_diff"])
             self.assertEqual((proj / "a.txt").read_text(encoding="utf-8"), "line1\n")
-            self.assertFalse(res["auto_retried"])
+            self.assertIsNone(res["auto_retried"])
+            self.assertEqual(res["retry_status"], "UNKNOWN")
+            self.assertEqual(res["upstream_retry_policy"], "upstream_auto_continue")
 
     def test_pr2_watchdog_aborts_sleeping_child_on_app_exit(self) -> None:
         calls = {"n": 0}
@@ -1246,6 +1250,439 @@ class TestGeminiAppBackend(unittest.TestCase):
             )
         self.assertFalse(closed)
         self.assertEqual(rc, 124)
+
+    def test_require_single_dispatch_and_retry_telemetry_disclosure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            h_bin = base / "bin" / "gemini-ax-helper"
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            m_root = base / "m"
+            o_root = base / "o"
+            s_dir = base / "s"
+
+            # --require-single-dispatch must fail closed before snapshot or dispatch.
+            called = {"n": 0}
+
+            def _never_run(cmd, **_kw):
+                called["n"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            blk = gab.run_gemini_app_task(
+                proj, "hi", task_id="sd-01", require_single_dispatch=True,
+                platform_name="darwin", env={}, home_dir=base / "h", app_path=base / "Gemini.app",
+                helper_bin=h_bin, mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                is_running_fn=lambda: True, runner=_never_run,
+            )
+            self.assertFalse(blk["ok"])
+            self.assertEqual(blk["status"], "BLOCKED")
+            self.assertEqual(blk["code"], "single_dispatch_unavailable")
+            self.assertFalse(blk["auto_retried"])
+            self.assertEqual(blk["upstream_retry_policy"], "not_dispatched")
+            self.assertEqual(called["n"], 0)
+            self.assertFalse((m_root / "sd-01").exists())
+            self.assertFalse((o_root / "sd-01.json").exists())
+
+            # CLI flag propagates to BLOCKED receipt.
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf), mock.patch("sys.platform", "darwin"):
+                rc_cli = gab.cli_main([
+                    "run", "--dir", str(proj), "--prompt", "hi", "--require-single-dispatch",
+                    "--mounts-root", str(m_root), "--manifests-root", str(o_root),
+                    "--state-dir", str(s_dir), "--helper-bin", str(h_bin),
+                ])
+            self.assertEqual(rc_cli, 2)
+            self.assertEqual(json.loads(buf.getvalue())["code"], "single_dispatch_unavailable")
+
+            def _make_runner(state_payload):
+                def _runner(cmd, **_kw):
+                    if Path(cmd[0]) == h_bin:
+                        sub = cmd[1]
+                        if sub == "check":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "gemini_running": True}), "")
+                        if sub == "composer-ready":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "composer_ready": True}), "")
+                        if sub == "read-model":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "model_readable": True, "model_tier": "Neon"}), "")
+                        if sub == "resolve-mount":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "folder_mode": "exact"}), "")
+                    sdir = Path(cmd[cmd.index("--dir") + 1])
+                    hd = sdir / ".gemini-task" / ("20261231-080100-" + ("0" * 32))
+                    hd.mkdir(parents=True)
+                    (hd / "result.md").write_text("ok\nDONE\n", encoding="utf-8")
+                    if state_payload is not None:
+                        tdir = s_dir / "tasks"
+                        tdir.mkdir(parents=True, exist_ok=True)
+                        rec = dict(state_payload)
+                        rec["dir"] = str(sdir.resolve())
+                        (tdir / "{}.json".format(sdir.name)).write_text(json.dumps(rec), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                return _runner
+
+            # Observed auto-continue retry (continue_count > 0).
+            r_retried = gab.run_gemini_app_task(
+                proj, "hi", task_id="rt-yes", platform_name="darwin", env={}, home_dir=base / "h",
+                app_path=base / "Gemini.app", helper_bin=h_bin, mounts_root=m_root,
+                manifests_root=o_root, state_dir=s_dir, is_running_fn=lambda: True,
+                runner=_make_runner({"continue_count": 2, "redispatch_count": 0, "quality_followups": 0}),
+            )
+            self.assertTrue(r_retried["ok"])
+            self.assertTrue(r_retried["auto_retried"])
+            self.assertEqual(r_retried["retry_status"], "observed")
+            self.assertEqual(r_retried["continue_count"], 2)
+            self.assertEqual(r_retried["upstream_retry_policy"], "upstream_auto_continue")
+
+            # Observed zero retries.
+            r_clean = gab.run_gemini_app_task(
+                proj, "hi", task_id="rt-no", platform_name="darwin", env={}, home_dir=base / "h",
+                app_path=base / "Gemini.app", helper_bin=h_bin, mounts_root=m_root,
+                manifests_root=o_root, state_dir=s_dir, is_running_fn=lambda: True,
+                runner=_make_runner({"continue_count": 0, "redispatch_count": 0, "quality_followups": 0}),
+            )
+            self.assertTrue(r_clean["ok"])
+            self.assertFalse(r_clean["auto_retried"])
+            self.assertEqual(r_clean["retry_status"], "observed")
+
+            # Missing or bool/invalid field -> UNKNOWN / None (never silently False).
+            for idx, payload in enumerate((
+                None,
+                {"continue_count": 0, "redispatch_count": False, "quality_followups": 0},
+                {"continue_count": 0},
+            )):
+                r_unk = gab.run_gemini_app_task(
+                    proj, "hi", task_id="rt-unk-{}".format(idx), platform_name="darwin", env={},
+                    home_dir=base / "h", app_path=base / "Gemini.app", helper_bin=h_bin,
+                    mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                    is_running_fn=lambda: True, runner=_make_runner(payload),
+                )
+                self.assertIsNone(r_unk["auto_retried"])
+                self.assertEqual(r_unk["retry_status"], "UNKNOWN")
+                self.assertEqual(r_unk["upstream_retry_policy"], "upstream_auto_continue")
+
+    def test_compute_unified_diff_git_apply_empty_eof_and_fifo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            b_dir = base / "baseline"
+            e_dir = base / "edited"
+            b_dir.mkdir()
+            e_dir.mkdir()
+
+            # 1. Create empty file.
+            (e_dir / "new_empty.txt").write_bytes(b"")
+            # 2. Delete empty file.
+            (b_dir / "del_empty.txt").write_bytes(b"")
+            # 3. Create non-empty file without trailing newline.
+            (e_dir / "new_noeol.txt").write_bytes(b"hello")
+            # 4. Modify file losing/gaining trailing newline.
+            (b_dir / "mod_eof.txt").write_bytes(b"line1")
+            (e_dir / "mod_eof.txt").write_bytes(b"line1\nline2")
+            # 5. FIFO must emit marker and never hang.
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(str(e_dir / "pipe_node"))
+
+            patch = gab._compute_unified_diff(b_dir, e_dir)
+            self.assertIn("new file mode 100644", patch)
+            self.assertIn("+++ b/new_empty.txt", patch)
+            self.assertIn("deleted file mode 100644", patch)
+            self.assertIn("--- a/del_empty.txt", patch)
+            self.assertIn("\\ No newline at end of file", patch)
+            if hasattr(os, "mkfifo"):
+                self.assertIn("Special file created/modified at b/pipe_node", patch)
+
+            # Strip only the non-git special-file marker before git apply --check.
+            git_patch_lines = [
+                ln for ln in patch.splitlines(keepends=True)
+                if not ln.startswith("Special file ")
+            ]
+            patch_file = base / "changes.patch"
+            patch_file.write_text("".join(git_patch_lines), encoding="utf-8")
+
+            # Prepare a real git repo matching baseline state.
+            repo = base / "apply_repo"
+            _init_git_repo(repo)
+            (repo / "del_empty.txt").write_bytes(b"")
+            (repo / "mod_eof.txt").write_bytes(b"line1")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+
+            chk = subprocess.run(
+                ["git", "-C", str(repo), "apply", "--check", str(patch_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr + "\nPATCH:\n" + "".join(git_patch_lines))
+            app = subprocess.run(
+                ["git", "-C", str(repo), "apply", str(patch_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(app.returncode, 0, app.stderr)
+            self.assertTrue((repo / "new_empty.txt").is_file())
+            self.assertEqual((repo / "new_empty.txt").read_bytes(), b"")
+            self.assertFalse((repo / "del_empty.txt").exists())
+            self.assertEqual((repo / "new_noeol.txt").read_bytes(), b"hello")
+            self.assertEqual((repo / "mod_eof.txt").read_bytes(), b"line1\nline2")
+
+    def test_prereq_failure_leaves_task_id_clean_and_prompt_secret_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            m_root = base / "m"
+            o_root = base / "o"
+            s_dir = base / "s"
+            h_bin = base / "bin" / "gemini-ax-helper"
+
+            # Missing helper with auto_build_helper=False must leave zero snapshot/manifest/baseline.
+            r_no_helper = gab.run_gemini_app_task(
+                proj, "hi", task_id="prereq-01", allow_edit=True, auto_build_helper=False,
+                platform_name="darwin", env={}, home_dir=base / "h", app_path=base / "Gemini.app",
+                helper_bin=h_bin, mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                is_running_fn=lambda: True,
+            )
+            self.assertEqual(r_no_helper["code"], "helper_not_built")
+            self.assertEqual(r_no_helper["upstream_retry_policy"], "not_dispatched")
+            self.assertFalse((m_root / "prereq-01").exists())
+            self.assertFalse((o_root / "prereq-01.json").exists())
+            self.assertFalse((s_dir / "baselines" / "prereq-01").exists())
+
+            # Failed AX probe must also leave zero snapshot/manifest/baseline.
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+
+            def _ax_fail(cmd, **_kw):
+                return subprocess.CompletedProcess(cmd, 1, json.dumps({"ok": False, "error": "not trusted"}), "")
+
+            r_no_ax = gab.run_gemini_app_task(
+                proj, "hi", task_id="prereq-02", allow_edit=True,
+                platform_name="darwin", env={}, home_dir=base / "h", app_path=base / "Gemini.app",
+                helper_bin=h_bin, mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                is_running_fn=lambda: True, runner=_ax_fail,
+            )
+            self.assertEqual(r_no_ax["code"], "ax_not_trusted")
+            self.assertFalse((m_root / "prereq-02").exists())
+            self.assertFalse((o_root / "prereq-02.json").exists())
+            self.assertFalse((s_dir / "baselines" / "prereq-02").exists())
+
+            # Secret in --prompt must be redacted in brief.md and counted in brief_redactions.
+            secret = "sk-proj-" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
+            captured_brief = {"text": ""}
+
+            def _ok_runner(cmd, **_kw):
+                if Path(cmd[0]) == h_bin:
+                    sub = cmd[1]
+                    if sub == "check":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "gemini_running": True}), "")
+                    if sub == "composer-ready":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "composer_ready": True}), "")
+                    if sub == "read-model":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "model_readable": True, "model_tier": "Neon"}), "")
+                    if sub == "resolve-mount":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "folder_mode": "exact"}), "")
+                brief_p = Path(cmd[cmd.index("--brief") + 1])
+                captured_brief["text"] = brief_p.read_text(encoding="utf-8")
+                sdir = Path(cmd[cmd.index("--dir") + 1])
+                hd = sdir / ".gemini-task" / ("20261231-080200-" + ("0" * 32))
+                hd.mkdir(parents=True)
+                (hd / "result.md").write_text("ok\nDONE\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            r_red = gab.run_gemini_app_task(
+                proj, "Check key " + secret, task_id="redact-01",
+                platform_name="darwin", env={}, home_dir=base / "h", app_path=base / "Gemini.app",
+                helper_bin=h_bin, mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                is_running_fn=lambda: True, runner=_ok_runner,
+            )
+            self.assertTrue(r_red["ok"], r_red)
+            self.assertGreaterEqual(r_red["brief_redactions"], 1)
+            self.assertNotIn(secret, captured_brief["text"])
+
+    def test_mcp_ping_missing_dir_symlink_registry_and_line_too_large(self) -> None:
+        import importlib.util
+
+        mcp_path = REPO_ROOT / "integrations" / "gemini_app_ext" / "gemini_readonly_mcp.py"
+        spec = importlib.util.spec_from_file_location("gemini_readonly_mcp_fix", str(mcp_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_reg = base / "caps.json"
+            real_reg.write_text('{"capabilities":[]}', encoding="utf-8")
+            sym_reg = base / "sym_caps.json"
+            sym_reg.symlink_to(real_reg)
+            srv = mod.ReadOnlyMCPServer(
+                registry_path=sym_reg,
+                receipts_dir=base / "does_not_exist",
+            )
+            # Standard MCP ping works both pre-init and post-init; notification returns None.
+            pre_ping = srv.handle_line(b'{"jsonrpc":"2.0","id":10,"method":"ping"}')
+            self.assertEqual(pre_ping, {"jsonrpc": "2.0", "id": 10, "result": {}})
+            self.assertIsNone(srv.handle_line(b'{"jsonrpc":"2.0","method":"ping"}'))
+            srv.handle_line(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+            post_ping = srv.handle_line(b'{"jsonrpc":"2.0","id":11,"method":"ping"}')
+            self.assertEqual(post_ping, {"jsonrpc": "2.0", "id": 11, "result": {}})
+
+            # Missing receipts_dir returns clean error without UnboundLocalError.
+            r_miss = srv.handle_line(b'{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_public_receipt","arguments":{"receipt_id":"rec-01"}}}')
+            self.assertTrue(r_miss["result"]["isError"])
+            self.assertIn("receipt_dir_unavailable", r_miss["result"]["content"][0]["text"])
+
+            # Symlinked capabilities.json must be rejected via O_NOFOLLOW.
+            r_sym = srv.handle_line(b'{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"get_capabilities","arguments":{}}}')
+            self.assertEqual(r_sym["error"]["code"], -32000)
+            self.assertEqual(r_sym["error"]["message"], "registry_unavailable")
+
+            # Oversized stdin line emits valid JSON-RPC error frame and exits 2.
+            oversized = b'{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + (b"x" * (mod.MAX_LINE_BYTES + 100)) + b'"}\n'
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(mcp_path)],
+                input=oversized,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            frame = json.loads(proc.stdout.decode("utf-8").strip())
+            self.assertEqual(frame["jsonrpc"], "2.0")
+            self.assertIsNone(frame["id"])
+            self.assertEqual(frame["error"]["code"], -32600)
+            self.assertEqual(frame["error"]["message"], "line_too_large")
+
+            # mcp registration-guide CLI payload check.
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc_g = gab.cli_main(["mcp", "registration-guide"])
+            self.assertEqual(rc_g, 0)
+            guide = json.loads(buf.getvalue())
+            self.assertEqual(guide["name"], "agy-public-readonly")
+            self.assertFalse(guide["allow_full_file_access"])
+            self.assertEqual(guide["approval"], "HUMAN_REQUIRED")
+
+    def test_pool_free_slots_excludes_unfinished_and_bad_outcomes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mounts = base / "mounts"
+            mounts.mkdir()
+            s_dir = base / "state"
+            t_dir = s_dir / "tasks"
+            t_dir.mkdir(parents=True)
+            m_real = os.path.realpath(str(mounts))
+            pool = {
+                "conversations": {
+                    "c_ok_done": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": True, "last_outcome": "done"},
+                    "c_bad_flag": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": False, "last_outcome": "done"},
+                    "c_timeout": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": True, "last_outcome": "timeout"},
+                    "c_needs_attn": {"status": "idle", "reserved_until": 0, "mount_dir": m_real, "last_done": None, "last_outcome": "needs_attention"},
+                    "c_unfinished_task": {"status": "idle", "reserved_until": 0, "mount_dir": m_real},
+                    "c_busy": {"status": "busy", "reserved_until": 0, "mount_dir": m_real, "last_done": True, "last_outcome": "done"},
+                    "c_reserved": {"status": "idle", "reserved_until": time.time() + 300, "mount_dir": m_real, "last_done": True, "last_outcome": "done"},
+                    "c_other_mount": {"status": "idle", "reserved_until": 0, "mount_dir": str(base / "other"), "last_done": True, "last_outcome": "done"},
+                }
+            }
+            (s_dir / "conv_pool.json").write_text(json.dumps(pool), encoding="utf-8")
+            (t_dir / "t1.json").write_text(
+                json.dumps({"conv_id": "c_unfinished_task", "started_ts": 100.0, "status": "failed", "app_state": "failed"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(gab._count_free_pool_slots(s_dir, mounts), 1)
+
+    def test_route_gemini_feature_argv_parses_cleanly_and_l1_wrappers(self) -> None:
+        features = ("chat", "ask", "temp-chat", "code-review", "code-edit", "task", "conversations", "models", "mcp", "gif", "library")
+        for feat in features:
+            r = gab.route_gemini_feature(feat)
+            self.assertTrue(r["ok"], feat)
+            self.assertEqual(r["owner"], "gemini-app", feat)
+            argv = r["argv"]
+            self.assertEqual(argv[:2], ["agy-bridge", "gemini-app"], feat)
+            self.assertEqual(r["command_hint"], " ".join(argv), feat)
+            # Parse sub-args cleanly against cli_main parser without executing mutating paths.
+            with mock.patch.object(gab, "run_gemini_app_chat", return_value={"ok": True}), \
+                 mock.patch.object(gab, "run_gemini_app_preset", return_value={"ok": True}), \
+                 mock.patch.object(gab, "list_gemini_app_conversations", return_value={"ok": True}), \
+                 mock.patch.object(gab, "get_or_cycle_gemini_app_model", return_value={"ok": True}), \
+                 mock.patch.object(gab, "list_bundled_mcp_connectors", return_value={"ok": True}), \
+                 mock.patch.object(gab, "open_gemini_view", return_value={"ok": True}), \
+                 mock.patch("sys.stdout", io.StringIO()):
+                rc = gab.cli_main(argv[2:])
+                self.assertEqual(rc, 0, feat)
+
+        # Exercise new L1 Python wrappers via stub helper binary.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stub = base / "gemini-app-controls"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "cmd = sys.argv[1]\n"
+                "if cmd == 'sidebar-filter':\n"
+                "    print(json.dumps({'ok': True, 'filter_label': sys.argv[2], 'changed': sys.argv[2] != 'status'}))\n"
+                "elif cmd == 'model-prev':\n"
+                "    print(json.dumps({'ok': True, 'before_label': 'Pro', 'after_label': 'Flash', 'changed': True}))\n"
+                "elif cmd == 'sidebar-toggle':\n"
+                "    print(json.dumps({'ok': True, 'sidebar_before': True, 'sidebar_after': False, 'changed': True}))\n"
+                "else:\n"
+                "    print(json.dumps({'ok': False, 'error': cmd}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(stub), 0o700)
+            s_dir = base / "state"
+            with mock.patch("sys.platform", "darwin"):
+                for args, check in (
+                    (["sidebar-filter", "status", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["filter_label"] == "status"),
+                    (["sidebar-filter", "needs-attention", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["changed"]),
+                    (["models", "--prev", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["after_label"] == "Flash"),
+                    (["sidebar-toggle", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)], lambda p: p["sidebar_after"] is False),
+                ):
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        rc = gab.cli_main(args)
+                    self.assertEqual(rc, 0, args)
+                    self.assertTrue(check(json.loads(buf.getvalue())), args)
+
+                # Airgap blocks mutating L1 wrapper calls.
+                ag_dir = base / "ag_repo"
+                ag_dir.mkdir()
+                (ag_dir / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+                res_ag = gab.filter_gemini_app_sidebar("all", project_dir=ag_dir, helper_bin=stub, state_dir=s_dir, platform_name="darwin")
+                self.assertEqual(res_ag["code"], "airgap_blocked")
+
+    def test_capabilities_ssot_all_first_party_tools_mapped_to_presets(self) -> None:
+        reg_path = REPO_ROOT / "integrations" / "gemini_app_ext" / "capabilities.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        fp_entries = [c for c in reg["capabilities"] if c.get("kind") == "first_party_tool"]
+        self.assertEqual(len(fp_entries), 59)
+        fp_by_name = {c["target"]: c for c in fp_entries}
+        preset_tools = set()
+        for pname, spec in reg["presets"].items():
+            for tool in spec.get("tools") or ():
+                self.assertIn(tool, fp_by_name, "preset {} references unknown tool {}".format(pname, tool))
+                self.assertNotEqual(fp_by_name[tool].get("status"), "BLOCKED", "preset {} references BLOCKED tool {}".format(pname, tool))
+                preset_tools.add(tool)
+        unmapped = set(fp_by_name.keys()) - preset_tools
+        for tool in unmapped:
+            self.assertEqual(fp_by_name[tool].get("status"), "BLOCKED", "unmapped tool {} must be BLOCKED".format(tool))
+            self.assertEqual(fp_by_name[tool].get("risk"), "BLOCKED", "unmapped tool {} must be BLOCKED risk".format(tool))
 
 
 if __name__ == "__main__":

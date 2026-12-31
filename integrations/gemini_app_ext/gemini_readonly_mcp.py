@@ -26,6 +26,7 @@ SERVER_VERSION = "0.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 MAX_LINE_BYTES = 65536
 MAX_RECEIPT_BYTES = 32768
+MAX_CAPABILITIES_BYTES = 512 * 1024
 MAX_CAPABILITIES_RETURNED = 50
 _RECEIPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _VALID_STATUSES = (
@@ -119,6 +120,40 @@ def _strict_json_loads(raw_text: str) -> Any:
     )
 
 
+def _safe_read_bounded_bytes(path: Path, max_bytes: int, err_prefix: str = "file") -> bytes:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = -1
+    try:
+        fd = os.open(str(path), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(err_prefix + "_not_regular")
+        if fst.st_nlink != 1:
+            raise ValueError(err_prefix + "_hardlink_rejected")
+        if fst.st_size > max_bytes:
+            raise ValueError(err_prefix + "_too_large")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(err_prefix + "_too_large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        raise ValueError(err_prefix + "_unavailable")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _tool_get_capabilities(args: Dict[str, Any], registry_path: Optional[Path] = None) -> Dict[str, Any]:
     allowed = frozenset(("layer", "status", "query"))
     extra = set(args.keys()) - allowed
@@ -135,9 +170,11 @@ def _tool_get_capabilities(args: Dict[str, Any], registry_path: Optional[Path] =
         raise _ProtocolError(-32602, "invalid_query")
 
     rp = registry_path if registry_path is not None else (_SCRIPT_DIR / "capabilities.json")
-    if not rp.is_file() or rp.is_symlink():
+    try:
+        raw = _safe_read_bounded_bytes(rp, MAX_CAPABILITIES_BYTES, err_prefix="registry")
+        reg = _strict_json_loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
         raise _ProtocolError(-32000, "registry_unavailable")
-    reg = _strict_json_loads(rp.read_text(encoding="utf-8"))
     q_low = (query or "").strip().lower()
     items: List[Dict[str, Any]] = []
     for it in sorted(reg.get("capabilities") or (), key=lambda x: str(x.get("id") or "")):
@@ -180,12 +217,13 @@ def _safe_open_receipt_bytes(receipt_id: str, receipts_dir: Path) -> bytes:
         dir_flags |= os.O_DIRECTORY
     if hasattr(os, "O_NOFOLLOW"):
         dir_flags |= os.O_NOFOLLOW
-    try:
-        dir_fd = os.open(str(base), dir_flags)
-    except OSError:
-        raise ValueError("receipt_dir_unavailable")
+    dir_fd = -1
     file_fd = -1
     try:
+        try:
+            dir_fd = os.open(str(base), dir_flags)
+        except OSError:
+            raise ValueError("receipt_dir_unavailable")
         dst = os.fstat(dir_fd)
         if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.getuid():
             raise ValueError("receipt_dir_untrusted")
@@ -227,7 +265,8 @@ def _safe_open_receipt_bytes(receipt_id: str, receipts_dir: Path) -> bytes:
     finally:
         if file_fd >= 0:
             os.close(file_fd)
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _tool_read_public_receipt(args: Dict[str, Any], receipts_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -301,6 +340,8 @@ class ReadOnlyMCPServer:
             )
         if method == "notifications/initialized":
             return None
+        if method == "ping":
+            return None if is_notification else self._ok(msg_id, {})
         if not self.initialized:
             return None if is_notification else self._err(msg_id, -32002, "not_initialized")
         if method == "tools/list":
@@ -344,12 +385,18 @@ def main() -> int:
         line = stdin_buf.readline(MAX_LINE_BYTES + 1)
         if not line:
             return 0
-        if len(line) > MAX_LINE_BYTES and not line.endswith(b"\n"):
+        if len(line) > MAX_LINE_BYTES:
+            err_frame = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "line_too_large"}}
+            sys.stdout.write(json.dumps(err_frame, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
             sys.stderr.write("protocol_error:line_too_large\n")
             return 2
         try:
             resp = srv.handle_line(line)
         except _ProtocolError as exc:
+            err_frame = {"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}}
+            sys.stdout.write(json.dumps(err_frame, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
             sys.stderr.write("protocol_error:{}\n".format(exc.message))
             return 2
         if resp is not None:
