@@ -809,6 +809,11 @@ private func findFilterMenuItem(
         }
         return nil
     }
+    for child in axChildren(button) where isContainer(child) {
+        if let item = findFirst(in: child, maxDepth: 10, matching: itemPredicate) {
+            return item
+        }
+    }
     if let item = findItemInContainers(inside: button, maxDepth: 8) {
         return item
     }
@@ -840,6 +845,9 @@ private func findOpenFilterMenu(
     let isMenuOrPopover: (AXUIElement) -> Bool = { element in
         let role = axRole(element)
         return role == "AXMenu" || role == "AXPopover"
+    }
+    for child in axChildren(button) where isMenuOrPopover(child) {
+        return child
     }
     if let menu = findFirst(in: button, maxDepth: 16, matching: isMenuOrPopover) {
         return menu
@@ -888,8 +896,17 @@ private func dismissOpenFilterMenu(
         candidateMenu = findOpenFilterMenu(for: app, window: activeWindow, button: button)
     }
     guard let menu = candidateMenu else { return }
-    if AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success {
+    if axActions(menu).contains(kAXCancelAction as String),
+       AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success {
         return
+    }
+    guard frontmostAppInfo().pid == app.processIdentifier else { return }
+    let closeDeadline = Date().addingTimeInterval(0.4)
+    while Date() < closeDeadline {
+        if findOpenFilterMenu(for: app, window: activeWindow, button: button) == nil {
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.05)
     }
     guard findOpenFilterMenu(for: app, window: activeWindow, button: button) != nil else { return }
     guard frontmostAppInfo().pid == app.processIdentifier else { return }
@@ -920,7 +937,7 @@ private func handleSidebarFilter(action: String) -> Never {
         ])
     }
     let openStatus = safePress(filterButton)
-    guard openStatus == .success || openStatus == .cannotComplete else {
+    guard openStatus == .success || openStatus == .cannotComplete || openStatus == .attributeUnsupported else {
         emitJSON([
             "ok": false,
             "filter_label": previousLabel,
@@ -951,7 +968,7 @@ private func handleSidebarFilter(action: String) -> Never {
         ], exitCode: 1)
     }
     let pickStatus = safePress(targetItem)
-    guard pickStatus == .success || pickStatus == .cannotComplete else {
+    guard pickStatus == .success || pickStatus == .cannotComplete || pickStatus == .attributeUnsupported else {
         dismissOpenFilterMenu(for: app, window: window, button: filterButton, item: targetItem)
         emitJSON([
             "ok": false,
