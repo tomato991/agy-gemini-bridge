@@ -550,6 +550,545 @@ class TestGeminiAppBackend(unittest.TestCase):
         src = (REPO_ROOT / "gemini_app_backend.py").read_text(encoding="utf-8")
         compile(src, "gemini_app_backend.py", "exec")
 
+    def test_default_ext_vendor_dir_checks_dist_files_and_user_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vendor = base / "share" / "agy-gemini-bridge" / "integrations" / "gemini_app_ext"
+            vendor.mkdir(parents=True)
+            swift_fp = vendor / "gemini_app_controls.swift"
+            swift_fp.write_text("// stub\n", encoding="utf-8")
+
+            class _FakeRec:
+                parts = ("share", "agy-gemini-bridge", "integrations", "gemini_app_ext", "gemini_app_controls.swift")
+
+            class _FakeDist:
+                files = [_FakeRec()]
+
+                def locate_file(self, _rec):
+                    return swift_fp
+
+            with mock.patch.object(gab, "REPO_ROOT", base / "no_checkout"), \
+                 mock.patch("importlib.metadata.distribution", return_value=_FakeDist()):
+                self.assertEqual(gab._default_ext_vendor_dir(), vendor)
+
+            with mock.patch.object(gab, "REPO_ROOT", base / "no_checkout"), \
+                 mock.patch("sysconfig.get_path", return_value=str(base / "no_prefix")), \
+                 mock.patch("site.USER_BASE", str(base)), \
+                 mock.patch("importlib.metadata.distribution", side_effect=FileNotFoundError("no dist")):
+                self.assertEqual(gab._default_ext_vendor_dir(), vendor)
+
+    def test_safe_read_handoff_file_rejects_symlink_hardlink_and_oversize_in_edit_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "secret.txt"
+            target.write_text("SECRET\n", encoding="utf-8")
+            sym = base / "result_sym.md"
+            os.symlink(str(target), str(sym))
+            txt, err = gab._safe_read_handoff_file(sym)
+            self.assertIsNone(txt)
+            self.assertEqual(err["reason"], "symlink_handoff_file")
+
+            hl = base / "result_hl.md"
+            os.link(str(target), str(hl))
+            txt, err = gab._safe_read_handoff_file(hl)
+            self.assertIsNone(txt)
+            self.assertEqual(err["reason"], "hardlink_handoff_file")
+
+            big = base / "result_big.md"
+            big.write_bytes(b"a" * 32)
+            txt, err = gab._safe_read_handoff_file(big, max_bytes=16)
+            self.assertIsNone(txt)
+            self.assertEqual(err["reason"], "oversize_handoff_file")
+
+            ok_file = base / "result_ok.md"
+            ok_file.write_text("ok\nDONE\n", encoding="utf-8")
+            txt, err = gab._safe_read_handoff_file(ok_file, max_bytes=16)
+            self.assertIsNone(err)
+            self.assertEqual(txt, "ok\nDONE\n")
+
+            # Verify run_gemini_app_task rejects symlink and oversize result.md in allow_edit mode.
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            h_bin = base / "bin" / "gemini-ax-helper"
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("line1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            def _make_edit_runner(mode: str):
+                def _runner(cmd, **_kw):
+                    if Path(cmd[0]) == h_bin:
+                        sub = cmd[1]
+                        if sub == "check":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "gemini_running": True}), "")
+                        if sub == "composer-ready":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "composer_ready": True}), "")
+                        if sub == "read-model":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "model_readable": True, "model_tier": "Neon"}), "")
+                        if sub == "resolve-mount":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "folder_mode": "exact"}), "")
+                    sdir = Path(cmd[cmd.index("--dir") + 1])
+                    hd = sdir / ".gemini-task" / "20261231-070100-0123456789abcdef0123456789abcdef"
+                    hd.mkdir(parents=True)
+                    if mode == "symlink":
+                        os.symlink(str(target), str(hd / "result.md"))
+                    else:
+                        (hd / "result.md").write_bytes(b"x" * (gab.MAX_HANDOFF_BYTES + 1))
+                    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                return _runner
+
+            sym_res = gab.run_gemini_app_task(
+                proj, "edit", task_id="sym-edit-01", allow_edit=True, platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", helper_bin=h_bin,
+                mounts_root=base / "m", manifests_root=base / "o", state_dir=base / "s",
+                is_running_fn=lambda: True, runner=_make_edit_runner("symlink"),
+            )
+            self.assertFalse(sym_res["ok"])
+            self.assertEqual(sym_res["status"], "readonly_violation")
+            self.assertEqual(sym_res["code"], "unsafe_handoff_file")
+            self.assertIn("foreground_before", sym_res)
+            self.assertIn("foreground_after", sym_res)
+            self.assertFalse(sym_res["auto_retried"])
+
+            big_res = gab.run_gemini_app_task(
+                proj, "edit", task_id="big-edit-01", allow_edit=True, platform_name="darwin", env={},
+                home_dir=base / "h", app_path=base / "Gemini.app", helper_bin=h_bin,
+                mounts_root=base / "m", manifests_root=base / "o", state_dir=base / "s",
+                is_running_fn=lambda: True, runner=_make_edit_runner("oversize"),
+            )
+            self.assertFalse(big_res["ok"])
+            self.assertEqual(big_res["status"], "readonly_violation")
+            self.assertEqual(big_res["code"], "unsafe_handoff_file")
+            self.assertFalse(big_res["auto_retried"])
+
+    def test_health_reads_real_slots_free_from_conv_pool(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            state_dir.mkdir()
+            mounts_a = base / "mounts_a"
+            mounts_b = base / "mounts_b"
+            mounts_a.mkdir()
+            mounts_b.mkdir()
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+
+            # Missing conv_pool.json -> 0
+            st0 = gab.get_gemini_app_health(
+                platform_name="darwin", app_path=base / "Gemini.app",
+                mounts_root=mounts_a, state_dir=state_dir,
+            )
+            self.assertEqual(st0["slots_free"], 0)
+
+            # Corrupt conv_pool.json -> 0
+            pool_file = state_dir / "conv_pool.json"
+            pool_file.write_text("{not-json", encoding="utf-8")
+            st_bad = gab.get_gemini_app_health(
+                platform_name="darwin", app_path=base / "Gemini.app",
+                mounts_root=mounts_a, state_dir=state_dir,
+            )
+            self.assertEqual(st_bad["slots_free"], 0)
+
+            # Valid pool: only c_free matches idle + unreserved + mounts_a.
+            pool_file.write_text(json.dumps({
+                "conversations": {
+                    "c_free": {"status": "idle", "mount_dir": str(mounts_a), "reserved_until": 0},
+                    "c_busy": {"status": "busy", "mount_dir": str(mounts_a), "reserved_until": 0},
+                    "c_other": {"status": "idle", "mount_dir": str(mounts_b), "reserved_until": 0},
+                    "c_reserved": {"status": "idle", "mount_dir": str(mounts_a), "reserved_until": time.time() + 300},
+                }
+            }), encoding="utf-8")
+            st1 = gab.get_gemini_app_health(
+                platform_name="darwin", app_path=base / "Gemini.app",
+                mounts_root=mounts_a, state_dir=state_dir,
+            )
+            self.assertEqual(st1["slots_free"], 1)
+
+    def test_prepare_pool_retries_axmenu_once_and_no_retry_post_submit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            h_bin = base / "bin" / "gemini-ax-helper"
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+            s_dir = base / "state"
+            m_root = base / "mounts"
+
+            calls = {"n": 0}
+
+            def _flaky_axmenu(cmd, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, "", "AXMenu error opening folder menu")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            with mock.patch("time.sleep") as mock_sleep:
+                res = gab.run_pool_command(
+                    "prepare-pool", mounts_root=m_root, helper_bin=h_bin, state_dir=s_dir,
+                    platform_name="darwin", runner=_flaky_axmenu,
+                )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(res["attempts"], 2)
+            mock_sleep.assert_called_once_with(0.4)
+            self.assertTrue((s_dir / "ax_ui.lock").exists())
+
+            # Persistent folder menu error stops after exactly 1 retry (2 total calls).
+            calls_persist = {"n": 0}
+
+            def _persist_menu(cmd, **_kw):
+                calls_persist["n"] += 1
+                return subprocess.CompletedProcess(cmd, 1, "folder menu timeout", "")
+
+            with mock.patch("time.sleep") as mock_sleep2:
+                res2 = gab.run_pool_command(
+                    "prepare-pool", mounts_root=m_root, helper_bin=h_bin, state_dir=s_dir,
+                    platform_name="darwin", runner=_persist_menu,
+                )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(calls_persist["n"], 2)
+            mock_sleep2.assert_called_once_with(0.4)
+
+            # Post-submit run_gemini_app_task must NEVER retry even on AXMenu/maybe_sent text.
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+            submit_calls = {"n": 0}
+
+            def _post_submit_fail(cmd, **_kw):
+                if Path(cmd[0]) == h_bin:
+                    sub = cmd[1]
+                    if sub == "check":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "gemini_running": True}), "")
+                    if sub == "composer-ready":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "composer_ready": True}), "")
+                    if sub == "read-model":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "model_readable": True, "model_tier": "Neon"}), "")
+                    if sub == "resolve-mount":
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "folder_mode": "exact"}), "")
+                submit_calls["n"] += 1
+                return subprocess.CompletedProcess(cmd, 1, "", "AXMenu maybe_sent after submit")
+
+            run_res = gab.run_gemini_app_task(
+                proj, "hi", task_id="no-retry-01", platform_name="darwin", env={}, home_dir=base / "h",
+                app_path=base / "Gemini.app", helper_bin=h_bin, mounts_root=m_root,
+                manifests_root=base / "o", state_dir=s_dir, is_running_fn=lambda: True, runner=_post_submit_fail,
+            )
+            self.assertFalse(run_res["ok"])
+            self.assertEqual(run_res["status"], "maybe_sent")
+            self.assertEqual(submit_calls["n"], 1)
+            self.assertFalse(run_res["auto_retried"])
+
+    def test_run_gemini_app_chat_redaction_airgap_and_zero_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            h_bin = base / "bin" / "gemini-app-controls"
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+            s_dir = base / "state"
+            fake_gh = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+            # Airgap in explicit project_dir blocks before calling helper.
+            ag_proj = base / "ag_proj"
+            ag_proj.mkdir()
+            (ag_proj / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+            called = {"n": 0}
+
+            def _should_not_run(cmd, **_kw):
+                called["n"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+            blocked_dir = gab.run_gemini_app_chat(
+                "hello", project_dir=ag_proj, helper_bin=h_bin, state_dir=s_dir,
+                platform_name="darwin", env={}, runner=_should_not_run,
+            )
+            self.assertFalse(blocked_dir["ok"])
+            self.assertEqual(blocked_dir["code"], "airgap_blocked")
+            self.assertEqual(called["n"], 0)
+            self.assertFalse(blocked_dir["auto_retried"])
+
+            # Airgap in cwd policy blocks even when project_dir is omitted.
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(str(ag_proj))
+                blocked_cwd = gab.run_gemini_app_chat(
+                    "hello", helper_bin=h_bin, state_dir=s_dir,
+                    platform_name="darwin", env={}, runner=_should_not_run,
+                )
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(blocked_cwd["code"], "airgap_blocked")
+            self.assertEqual(called["n"], 0)
+
+            # Successful ask-mode temp-chat redacts secret, uses 0600 temp file, deletes it after.
+            seen = {"content": "", "mode": 0, "pf": None, "calls": 0}
+
+            def _ok_chat(cmd, **_kw):
+                seen["calls"] += 1
+                pf = Path(cmd[cmd.index("--prompt-file") + 1])
+                seen["pf"] = pf
+                seen["content"] = pf.read_text(encoding="utf-8")
+                seen["mode"] = pf.stat().st_mode & 0o777
+                self.assertIn("--temp-chat", cmd)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "ok": True,
+                    "status": "ok",
+                    "requested_mode": "ask",
+                    "observed_mode": "ask",
+                    "model_label": "Gemini 3 Pro",
+                    "temp_chat": True,
+                    "text": "EXT_CHAT_OK",
+                    "frontmost_before": {"name": "Terminal", "pid": 111},
+                    "frontmost_after": {"name": "Terminal", "pid": 111},
+                }), "")
+
+            ok_res = gab.run_gemini_app_chat(
+                f"check token {fake_gh}", temp_chat=True, timeout_sec=45.0,
+                helper_bin=h_bin, state_dir=s_dir, platform_name="darwin", env={}, runner=_ok_chat,
+            )
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertEqual(ok_res["status"], "ok")
+            self.assertEqual(ok_res["requested_mode"], "ask")
+            self.assertEqual(ok_res["observed_mode"], "ask")
+            self.assertEqual(ok_res["observed_model_label"], "Gemini 3 Pro")
+            self.assertTrue(ok_res["temp_chat"])
+            self.assertGreaterEqual(ok_res["redaction_count"], 1)
+            self.assertEqual(ok_res["text"], "EXT_CHAT_OK")
+            self.assertEqual(ok_res["foreground_before"], {"name": "Terminal", "pid": 111})
+            self.assertEqual(ok_res["foreground_after"], {"name": "Terminal", "pid": 111})
+            self.assertFalse(ok_res["auto_retried"])
+            self.assertNotIn(fake_gh, seen["content"])
+            self.assertEqual(seen["mode"], 0o600)
+            self.assertFalse(seen["pf"].exists())
+
+            # maybe_sent, output_unverified, and TimeoutExpired do zero auto-retry.
+            for expected_status in ("maybe_sent", "output_unverified"):
+                c = {"n": 0}
+
+                def _status_runner(cmd, _st=expected_status, _c=c, **_kw):
+                    _c["n"] += 1
+                    return subprocess.CompletedProcess(cmd, 1, json.dumps({
+                        "ok": False, "status": _st, "observed_mode": "ask", "text": "",
+                    }), "")
+
+                r = gab.run_gemini_app_chat(
+                    "ping", helper_bin=h_bin, state_dir=s_dir,
+                    platform_name="darwin", env={}, runner=_status_runner,
+                )
+                self.assertFalse(r["ok"])
+                self.assertEqual(r["status"], expected_status)
+                self.assertEqual(c["n"], 1)
+                self.assertFalse(r["auto_retried"])
+
+            tc = {"n": 0}
+
+            def _timeout_runner(cmd, **_kw):
+                tc["n"] += 1
+                raise subprocess.TimeoutExpired(cmd, timeout=1.0)
+
+            tr = gab.run_gemini_app_chat(
+                "ping", timeout_sec=5.0, helper_bin=h_bin, state_dir=s_dir,
+                platform_name="darwin", env={}, runner=_timeout_runner,
+            )
+            self.assertFalse(tr["ok"])
+            self.assertEqual(tr["status"], "maybe_sent")
+            self.assertEqual(tc["n"], 1)
+            self.assertFalse(tr["auto_retried"])
+
+    def test_build_ext_helper_atomic_and_codesign_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vdir = base / "ext"
+            vdir.mkdir()
+            (vdir / "gemini_app_controls.swift").write_text("print(\"ok\")\n", encoding="utf-8")
+            target = base / "bin" / "gemini-app-controls"
+            cs_calls = {"n": 0}
+
+            def _runner(cmd, **_kw):
+                exe = Path(cmd[0]).name
+                if exe == "swiftc":
+                    self.assertIn("-warnings-as-errors", cmd)
+                    Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if exe == "lipo":
+                    return subprocess.CompletedProcess(cmd, 0, "arm64\n", "")
+                if exe == "codesign":
+                    cs_calls["n"] += 1
+                    return subprocess.CompletedProcess(cmd, 1 if cs_calls["n"] == 1 else 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+            built = gab.build_ext_helper(
+                ext_vendor_dir=vdir, helper_bin=target, platform_name="darwin", runner=_runner,
+            )
+            self.assertTrue(built["ok"])
+            self.assertEqual(built["archs"], "arm64")
+            self.assertEqual(cs_calls["n"], 3)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+
+            with self.assertRaises(gab.GeminiAppPolicyError) as ctx:
+                gab.build_ext_helper(
+                    ext_vendor_dir=vdir, helper_bin=target, platform_name="linux", runner=_runner,
+                )
+            self.assertEqual(ctx.exception.code, "unsupported_platform")
+
+    def test_ext_cli_routing_mode_conversations_models_probe_view_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stub = base / "gemini-app-controls"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "sub = args[0] if args else ''\n"
+                "if sub == 'mode-status':\n"
+                "    print(json.dumps({'ok': True, 'observed_mode': 'ask', 'model_label': 'Pro'}))\n"
+                "elif sub == 'sidebar-list':\n"
+                "    print(json.dumps({'ok': True, 'nav_items': [], 'notebooks': [], 'conversations': [{'id': 'c_1', 'desc': 't', 'pinned': False, 'ready': True}]}))\n"
+                "elif sub == 'model-read':\n"
+                "    print(json.dumps({'ok': True, 'model_label': 'Pro'}))\n"
+                "elif sub == 'model-next':\n"
+                "    print(json.dumps({'ok': True, 'before_label': 'Pro', 'after_label': 'Flash', 'changed': True}))\n"
+                "elif sub == 'view-probe':\n"
+                "    print(json.dumps({'ok': True, 'view': args[args.index('--view') + 1], 'restore': '--restore' in args, 'controls': []}))\n"
+                "elif sub == 'chat-send':\n"
+                "    print(json.dumps({'ok': True, 'status': 'ok', 'observed_mode': 'ask', 'model_label': 'Flash', 'temp_chat': '--temp-chat' in args, 'text': 'HI'}))\n"
+                "else:\n"
+                "    sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(stub), 0o700)
+            s_dir = base / "state"
+
+            def _call(argv):
+                with mock.patch.object(sys, "platform", "darwin"), mock.patch("sys.stdout") as out:
+                    rc = gab.cli_main(argv)
+                return rc, json.loads("".join(call.args[0] for call in out.write.call_args_list))
+
+            rc1, p1 = _call(["mode-status", "--ext-helper-bin", str(stub)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(p1["observed_mode"], "ask")
+
+            rc2, p2 = _call(["conversations", "--ext-helper-bin", str(stub)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(p2["conversations"]), 1)
+
+            rc3, p3 = _call(["models", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(p3["model_label"], "Pro")
+
+            rc4, p4 = _call(["models", "--next", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)])
+            self.assertEqual(rc4, 0)
+            self.assertTrue(p4["changed"])
+
+            rc5, p5 = _call(["probe-view", "--view", "images", "--restore", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)])
+            self.assertEqual(rc5, 0)
+            self.assertEqual(p5["view"], "images")
+            self.assertTrue(p5["restore"])
+
+            rc6, p6 = _call(["chat", "--prompt", "hello", "--temp-chat", "--ext-helper-bin", str(stub), "--state-dir", str(s_dir)])
+            self.assertEqual(rc6, 0)
+            self.assertEqual(p6["text"], "HI")
+            self.assertTrue(p6["temp_chat"])
+            self.assertFalse(p6["auto_retried"])
+
+            # Invalid view must be rejected by argparse.
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as bad_view:
+                gab.cli_main(["probe-view", "--view", "invalid-view"])
+            self.assertEqual(bad_view.exception.code, 2)
+
+    def test_followup_revalidates_airgap_and_company_remote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app = base / "Gemini.app" / "Contents"
+            fake_app.mkdir(parents=True)
+            (fake_app / "Info.plist").write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleShortVersionString</key><string>1.153.4</string></dict></plist>'
+            )
+            h_bin = base / "bin" / "gemini-ax-helper"
+            h_bin.parent.mkdir(parents=True)
+            h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(str(h_bin), 0o700)
+            proj = base / "repo"
+            _init_git_repo(proj)
+            (proj / "a.txt").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(proj), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-m", "init"], check=True, capture_output=True)
+
+            m_root = base / "m"
+            o_root = base / "o"
+            s_dir = base / "s"
+            gab.build_sanitized_snapshot(
+                proj, "fu-01", mounts_root=m_root, manifests_root=o_root, env={}, home_dir=base / "h",
+            )
+
+            called = {"n": 0}
+
+            def _never_run(cmd, **_kw):
+                called["n"] += 1
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            # Post-snapshot company remote must block followup.
+            rem_res = gab.run_gemini_app_task(
+                proj, "follow up", task_id="fu-01", conv_id="c_123",
+                platform_name="darwin", env={}, home_dir=base / "h", app_path=base / "Gemini.app",
+                helper_bin=h_bin, mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                remotes_override=["origin\thttps://gitlab.wd.in/pnc/domagv.x2.git (fetch)"],
+                is_running_fn=lambda: True, runner=_never_run,
+            )
+            self.assertFalse(rem_res["ok"])
+            self.assertEqual(rem_res["code"], "company_remote_blocked")
+            self.assertEqual(called["n"], 0)
+            self.assertFalse(rem_res["auto_retried"])
+
+            # Post-snapshot airgap = true must block followup.
+            (proj / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+            ag_res = gab.run_gemini_app_task(
+                proj, "follow up", task_id="fu-01", conv_id="c_123",
+                platform_name="darwin", env={}, home_dir=base / "h", app_path=base / "Gemini.app",
+                helper_bin=h_bin, mounts_root=m_root, manifests_root=o_root, state_dir=s_dir,
+                is_running_fn=lambda: True, runner=_never_run,
+            )
+            self.assertFalse(ag_res["ok"])
+            self.assertEqual(ag_res["code"], "airgap_blocked")
+            self.assertEqual(called["n"], 0)
+            self.assertFalse(ag_res["auto_retried"])
+
+    def test_supervised_upstream_uses_monotonic_clock(self) -> None:
+        with mock.patch("time.time", return_value=0.0):
+            rc, _out, _err, closed = gab._run_supervised_upstream(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                env=dict(os.environ),
+                timeout_sec=0.25,
+                is_running_fn=lambda: True,
+                poll_sec=0.05,
+            )
+        self.assertFalse(closed)
+        self.assertEqual(rc, 124)
+
 
 if __name__ == "__main__":
     unittest.main()

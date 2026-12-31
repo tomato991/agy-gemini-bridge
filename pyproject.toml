@@ -57,3 +57,7 @@ py-modules = [
   "integrations/geminidock/LICENSE",
   "integrations/geminidock/UPSTREAM.md",
 ]
+"share/agy-gemini-bridge/integrations/gemini_app_ext" = [
+  "integrations/gemini_app_ext/gemini_app_controls.swift",
+  "integrations/gemini_app_ext/README.md",
+]

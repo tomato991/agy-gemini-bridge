@@ -17,6 +17,7 @@ Security contract:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
 import hashlib
 import io
@@ -31,23 +32,29 @@ import subprocess
 import sys
 import sysconfig
 import tarfile
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 REPO_ROOT = Path(__file__).resolve().parent
 
 
-def _default_vendor_dir() -> Path:
-    local = REPO_ROOT / "integrations" / "geminidock"
+def _resolve_integration_dir(subdir: str, marker_file: str) -> Path:
+    local = REPO_ROOT / "integrations" / subdir
     if local.is_dir():
         return local
     try:
         import importlib.metadata as _im
         dist = _im.distribution("agy-gemini-bridge")
         for rec in dist.files or ():
-            if rec.parts[-2:] == ("geminidock", "ax_helper.swift"):
+            if rec.parts[-2:] == (subdir, marker_file):
                 located = Path(dist.locate_file(rec)).parent
                 if located.is_dir():
                     return located
@@ -62,13 +69,22 @@ def _default_vendor_dir() -> Path:
     if user_base:
         candidates.append(str(user_base))
     for base in candidates:
-        installed = Path(base) / "share" / "agy-gemini-bridge" / "integrations" / "geminidock"
+        installed = Path(base) / "share" / "agy-gemini-bridge" / "integrations" / subdir
         if installed.is_dir():
             return installed
     return local
 
 
+def _default_vendor_dir() -> Path:
+    return _resolve_integration_dir("geminidock", "ax_helper.swift")
+
+
+def _default_ext_vendor_dir() -> Path:
+    return _resolve_integration_dir("gemini_app_ext", "gemini_app_controls.swift")
+
+
 VENDOR_DIR = _default_vendor_dir()
+EXT_VENDOR_DIR = _default_ext_vendor_dir()
 DEFAULT_GEMINI_APP_PATH = Path("/Applications/Gemini.app")
 DEFAULT_BASE_DIR = Path.home() / ".agy-bridge" / "gemini-app"
 DEFAULT_MOUNTS_ROOT = DEFAULT_BASE_DIR / "mounts"
@@ -76,6 +92,11 @@ DEFAULT_MANIFESTS_ROOT = DEFAULT_BASE_DIR / "manifests"
 DEFAULT_STATE_DIR = DEFAULT_BASE_DIR / "state"
 DEFAULT_BIN_DIR = DEFAULT_BASE_DIR / "bin"
 DEFAULT_HELPER_BIN = DEFAULT_BIN_DIR / "gemini-ax-helper"
+DEFAULT_EXT_HELPER_BIN = DEFAULT_BIN_DIR / "gemini-app-controls"
+MAX_HANDOFF_BYTES = 2 * 1024 * 1024
+VALID_PROBE_VIEWS: Tuple[str, ...] = ("library", "images", "videos", "scheduled", "custom", "agent", "new-chat")
+_AX_UI_LOCK_GUARD = threading.Lock()
+_AX_UI_THREAD_LOCKS: Dict[str, threading.Lock] = {}
 _ALLOWED_HANDOFF_FILES = frozenset(("brief.md", "result.md", ".alive"))
 _HANDOFF_DIR_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{32}$")
 TESTED_GEMINI_APP_VERSIONS: Tuple[str, ...] = ("1.153.4",)
@@ -621,23 +642,19 @@ def _upstream_env(
     return env
 
 
-def build_ax_helper(
+def _compile_swift_helper(
+    src: Path,
+    target: Path,
     *,
-    vendor_dir: Optional[Path] = None,
-    helper_bin: Optional[Path] = None,
     platform_name: Optional[str] = None,
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Atomically compile vendored ``ax_helper.swift`` outside the repo checkout."""
+    """Atomically compile a standalone Swift AX CLI with codesign verification."""
     plat = platform_name if platform_name is not None else sys.platform
     if plat != "darwin":
         raise GeminiAppPolicyError("unsupported_platform", "Gemini.app AX helper builds on macOS only")
-    vdir = Path(vendor_dir) if vendor_dir is not None else VENDOR_DIR
-    vendor = verify_vendor_checksums(vdir)
-    if not vendor["ok"]:
-        raise GeminiAppPolicyError("vendor_checksum_mismatch", "Vendored GeminiDock checksum mismatch")
-    src = vdir / "ax_helper.swift"
-    target = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_HELPER_BIN
+    if not src.is_file() or src.is_symlink():
+        raise GeminiAppPolicyError("swift_source_missing", "Swift helper source missing or symlink: {}".format(src))
     target.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(str(target.parent), 0o700)
     tmp_bin = target.with_name(".{}.{}.{}.tmp".format(target.name, os.getpid(), int(time.time() * 1000)))
@@ -695,6 +712,213 @@ def build_ax_helper(
         except OSError:
             pass
         raise
+
+
+def build_ax_helper(
+    *,
+    vendor_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically compile vendored ``ax_helper.swift`` outside the repo checkout."""
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        raise GeminiAppPolicyError("unsupported_platform", "Gemini.app AX helper builds on macOS only")
+    vdir = Path(vendor_dir) if vendor_dir is not None else VENDOR_DIR
+    vendor = verify_vendor_checksums(vdir)
+    if not vendor["ok"]:
+        raise GeminiAppPolicyError("vendor_checksum_mismatch", "Vendored GeminiDock checksum mismatch")
+    target = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_HELPER_BIN
+    return _compile_swift_helper(vdir / "ax_helper.swift", target, platform_name=plat, runner=runner)
+
+
+def build_ext_helper(
+    *,
+    ext_vendor_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically compile Phase A companion helper ``gemini_app_controls.swift``."""
+    vdir = Path(ext_vendor_dir) if ext_vendor_dir is not None else EXT_VENDOR_DIR
+    target = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_EXT_HELPER_BIN
+    return _compile_swift_helper(vdir / "gemini_app_controls.swift", target, platform_name=platform_name, runner=runner)
+
+
+def _safe_read_handoff_file(
+    path: Path,
+    max_bytes: int = MAX_HANDOFF_BYTES,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Read a handoff file only if it is a single-link regular file within max_bytes."""
+    p_str = str(path)
+    try:
+        st = os.lstat(p_str)
+    except OSError as exc:
+        return None, {"reason": "stat_failed", "path": p_str, "detail": str(exc)}
+    if stat.S_ISLNK(st.st_mode):
+        return None, {"reason": "symlink_handoff_file", "path": p_str}
+    if not stat.S_ISREG(st.st_mode):
+        return None, {"reason": "non_regular_handoff_file", "path": p_str}
+    if st.st_nlink != 1:
+        return None, {"reason": "hardlink_handoff_file", "path": p_str}
+    if st.st_size > max_bytes:
+        return None, {"reason": "oversize_handoff_file", "path": p_str, "size": int(st.st_size)}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(p_str, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            return None, {"reason": "non_regular_handoff_file", "path": p_str}
+        if fst.st_ino != st.st_ino or fst.st_dev != st.st_dev:
+            return None, {"reason": "handoff_file_changed", "path": p_str}
+        if fst.st_size > max_bytes:
+            return None, {"reason": "oversize_handoff_file", "path": p_str, "size": int(fst.st_size)}
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, {"reason": "oversize_handoff_file", "path": p_str, "size": total}
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace"), None
+    except OSError as exc:
+        return None, {"reason": "open_failed", "path": p_str, "detail": str(exc)}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _thread_lock_for(lock_key: str) -> threading.Lock:
+    with _AX_UI_LOCK_GUARD:
+        lock = _AX_UI_THREAD_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _AX_UI_THREAD_LOCKS[lock_key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _ax_ui_lease(state_dir: Path) -> Iterator[None]:
+    """Serialize live Gemini.app AX UI operations via flock + in-process lock."""
+    s_dir = Path(state_dir).expanduser().resolve()
+    s_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(s_dir), 0o700)
+    except OSError:
+        pass
+    lock_path = s_dir / "ax_ui.lock"
+    t_lock = _thread_lock_for(str(lock_path))
+    fh = None
+    with t_lock:
+        try:
+            if _fcntl is not None:
+                fh = open(str(lock_path), "a+b")
+                try:
+                    os.chmod(str(lock_path), 0o600)
+                except OSError:
+                    pass
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+            yield
+        finally:
+            if fh is not None:
+                try:
+                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+def _normalize_foreground(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        name = str(raw.get("name") or "").strip()
+        pid_val = raw.get("pid")
+        pid: Optional[int] = None
+        if pid_val is not None and pid_val != "":
+            try:
+                pid = int(pid_val)
+            except (TypeError, ValueError):
+                pid = None
+        return {"name": name, "pid": pid}
+    if isinstance(raw, str):
+        return {"name": raw.strip(), "pid": None}
+    return {"name": "", "pid": None}
+
+
+def _get_foreground_app(platform_name: Optional[str] = None) -> Dict[str, Any]:
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return {"name": "", "pid": None}
+    try:
+        proc = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                'tell application "System Events" to get {name, unix id} of first application process whose frontmost is true',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {"name": "", "pid": None}
+        out = (proc.stdout or "").strip()
+        if not out:
+            return {"name": "", "pid": None}
+        parts = [p.strip() for p in out.rsplit(",", 1)]
+        if len(parts) == 2:
+            try:
+                return {"name": parts[0], "pid": int(parts[1])}
+            except ValueError:
+                return {"name": out, "pid": None}
+        return {"name": out, "pid": None}
+    except Exception:
+        return {"name": "", "pid": None}
+
+
+def _count_free_pool_slots(state_dir: Path, mounts_root: Optional[Path] = None) -> int:
+    pool_file = Path(state_dir).expanduser() / "conv_pool.json"
+    if not pool_file.is_file() or pool_file.is_symlink():
+        return 0
+    try:
+        data = json.loads(pool_file.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    convs = data.get("conversations")
+    if not isinstance(convs, dict):
+        return 0
+    target_mount = os.path.realpath(str(Path(mounts_root).expanduser())) if mounts_root is not None else ""
+    now = time.time()
+    count = 0
+    for entry in convs.values():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("status") or "").strip().lower() != "idle":
+            continue
+        try:
+            if float(entry.get("reserved_until") or 0.0) > now:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if target_mount:
+            mount_raw = str(entry.get("mount_dir") or "").strip()
+            if not mount_raw or os.path.realpath(mount_raw) != target_mount:
+                continue
+        count += 1
+    return count
 
 
 def _run_helper_json(
@@ -919,16 +1143,42 @@ def run_pool_command(
     if action == "pool-free":
         cmd.append("--json")
     run_fn = runner if runner is not None else subprocess.run
-    proc = run_fn(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=180.0 if action == "prepare-pool" else 20.0,
-        env=_upstream_env(helper_bin=h_bin, state_dir=s_dir, mounts_root=m_root, base_env=env),
-        check=False,
-    )
-    out = (proc.stdout or "").strip()
-    err = (proc.stderr or "").strip()
+    call_timeout = 180.0 if action == "prepare-pool" else 20.0
+    run_env = _upstream_env(helper_bin=h_bin, state_dir=s_dir, mounts_root=m_root, base_env=env)
+    attempts = 0
+    proc: Any = None
+    out = ""
+    err = ""
+
+    def _invoke_once() -> Tuple[Any, str, str]:
+        p = run_fn(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=call_timeout,
+            env=run_env,
+            check=False,
+        )
+        return p, (p.stdout or "").strip(), (p.stderr or "").strip()
+
+    def _is_transient_axmenu(rc_val: int, stdout_val: str, stderr_val: str) -> bool:
+        if rc_val == 0:
+            return False
+        combined = (stdout_val + "\n" + stderr_val).lower()
+        return ("axmenu" in combined) or ("folder menu" in combined)
+
+    if action == "prepare-pool":
+        with _ax_ui_lease(s_dir):
+            attempts = 1
+            proc, out, err = _invoke_once()
+            if _is_transient_axmenu(int(proc.returncode), out, err):
+                time.sleep(0.4)
+                attempts = 2
+                proc, out, err = _invoke_once()
+    else:
+        attempts = 1
+        proc, out, err = _invoke_once()
+
     parsed: Any = None
     if action == "pool-free" and out:
         try:
@@ -943,6 +1193,7 @@ def run_pool_command(
         "stderr": err,
         "data": parsed,
         "mounts_root": str(m_root),
+        "attempts": attempts,
     }
 
 
@@ -983,7 +1234,7 @@ def _run_supervised_upstream(
     """Run upstream ``gemini-app-run`` and abort the process group if Gemini.app exits."""
     import tempfile
 
-    deadline = time.time() + timeout_sec
+    deadline = time.monotonic() + timeout_sec
     app_closed = False
     with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
         popen_kw: Dict[str, Any] = {"stdout": out_f, "stderr": err_f, "env": env}
@@ -1001,11 +1252,11 @@ def _run_supervised_upstream(
                     _terminate_proc_group(proc)
                     rc = 130
                     break
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     _terminate_proc_group(proc)
                     rc = 124
                     break
-                time.sleep(min(poll_sec, max(0.05, deadline - time.time())))
+                time.sleep(min(poll_sec, max(0.05, deadline - time.monotonic())))
         except BaseException:
             _terminate_proc_group(proc)
             raise
@@ -1105,6 +1356,13 @@ def run_gemini_app_task(
                         "auto_retried": False,
                     }
             resolved_src = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("source_dir") or "")
+            if resolved_src and os.path.lexists(resolved_src):
+                validate_project_dir(
+                    Path(resolved_src),
+                    env=dict(cur_env),
+                    home_dir=home_dir,
+                    remotes_override=remotes_override,
+                )
         else:
             if project_dir is None:
                 raise GeminiAppPolicyError("missing_dir", "--dir is required when no existing snapshot matches --task-id")
@@ -1186,6 +1444,7 @@ def run_gemini_app_task(
     app_closed_mid_run = False
     call_timeout = max(30.0, float(timeout_min) * 60.0 + 90.0)
     run_env = _upstream_env(helper_bin=h_bin, state_dir=s_dir, mounts_root=m_root, base_env=dict(cur_env))
+    fg_before = _get_foreground_app(platform_name=plat) if runner is None else {"name": "", "pid": None}
     if runner is not None:
         try:
             proc = runner(cmd, capture_output=True, text=True, timeout=call_timeout, env=run_env, check=False)
@@ -1204,6 +1463,7 @@ def run_gemini_app_task(
             timeout_sec=call_timeout,
             is_running_fn=running_check,
         )
+    fg_after = _get_foreground_app(platform_name=plat) if runner is None else {"name": "", "pid": None}
 
     elapsed = round(time.time() - started_ts, 2)
     if app_closed_mid_run:
@@ -1216,18 +1476,38 @@ def run_gemini_app_task(
             "snapshot_dir": str(snap_dir),
             "manifest_path": str(manifest_path),
             "elapsed_sec": elapsed,
+            "foreground_before": fg_before,
+            "foreground_after": fg_after,
             "auto_retried": False,
         }
     after_handoffs = _list_handoff_dirs(snap_dir)
     new_handoffs = sorted(after_handoffs - before_handoffs)
     handoff_dir = (snap_dir / ".gemini-task" / new_handoffs[-1]) if new_handoffs else None
-    result_text = ""
-    if handoff_dir is not None and (handoff_dir / "result.md").is_file():
-        result_text = (handoff_dir / "result.md").read_text(encoding="utf-8", errors="replace")
-
     meta = _find_task_state_metadata(s_dir, snap_dir, before_state_files)
     resolved_conv_id = str(meta.get("conv_id") or (conv_id or "")).strip()
     model_tier = str(meta.get("model_tier") or probe.get("model_tier") or "")
+
+    result_text = ""
+    if handoff_dir is not None:
+        result_path = handoff_dir / "result.md"
+        if os.path.lexists(str(result_path)):
+            safe_text, safe_err = _safe_read_handoff_file(result_path)
+            if safe_err is not None:
+                return {
+                    "ok": False,
+                    "status": "readonly_violation",
+                    "code": "unsafe_handoff_file",
+                    "task_id": tid,
+                    "conv_id": resolved_conv_id,
+                    "snapshot_dir": str(snap_dir),
+                    "manifest_path": str(manifest_path),
+                    "violations": [safe_err],
+                    "elapsed_sec": elapsed,
+                    "foreground_before": fg_before,
+                    "foreground_after": fg_after,
+                    "auto_retried": False,
+                }
+            result_text = safe_text or ""
 
     ro_check: Optional[Dict[str, Any]] = None
     unified_diff = ""
@@ -1246,6 +1526,8 @@ def run_gemini_app_task(
                 "manifest_path": str(manifest_path),
                 "violations": ro_check["violations"],
                 "elapsed_sec": elapsed,
+                "foreground_before": fg_before,
+                "foreground_after": fg_after,
                 "auto_retried": False,
             }
 
@@ -1268,10 +1550,304 @@ def run_gemini_app_task(
         "unified_diff": unified_diff,
         "readonly_ok": bool(ro_check["ok"]) if ro_check is not None else None,
         "elapsed_sec": elapsed,
+        "foreground_before": fg_before,
+        "foreground_after": fg_after,
         "stdout": stdout[-2000:] if stdout else "",
         "stderr": stderr[-2000:] if stderr else "",
         "auto_retried": False,
     }
+
+
+def _check_ext_airgap(project_dir: Optional[Path] = None) -> None:
+    checked: List[Path] = []
+    if project_dir is not None:
+        checked.append(Path(project_dir).expanduser())
+    try:
+        cwd = Path.cwd()
+        if cwd not in checked:
+            checked.append(cwd)
+    except OSError:
+        pass
+    for target in checked:
+        if not target.exists():
+            continue
+        pol = _load_project_policy(target)
+        if pol["airgap"]:
+            raise GeminiAppPolicyError("airgap_blocked", "airgap=true forbids Gemini.app chat dispatch")
+
+
+def _run_ext_helper_command(
+    sub_args: Sequence[str],
+    *,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    timeout_sec: float = 20.0,
+    use_lease: bool = False,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return {"ok": False, "status": "BLOCKED", "code": "unsupported_platform", "error": "macOS only"}
+    h_bin = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_EXT_HELPER_BIN
+    if not h_bin.is_file():
+        return {"ok": False, "status": "BLOCKED", "code": "helper_not_built", "error": "Run build-ext-helper first"}
+    s_dir = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
+    if use_lease:
+        with _ax_ui_lease(s_dir):
+            rc, data = _run_helper_json(h_bin, sub_args, timeout_sec=timeout_sec, runner=runner)
+    else:
+        rc, data = _run_helper_json(h_bin, sub_args, timeout_sec=timeout_sec, runner=runner)
+    result = dict(data)
+    result["ok"] = bool(rc == 0 and data.get("ok", False))
+    result["returncode"] = int(rc)
+    return result
+
+
+def get_gemini_app_mode_status(
+    *,
+    helper_bin: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ext_helper_command(["mode-status"], helper_bin=helper_bin, platform_name=platform_name, runner=runner)
+
+
+def list_gemini_app_conversations(
+    *,
+    helper_bin: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    return _run_ext_helper_command(["sidebar-list"], helper_bin=helper_bin, platform_name=platform_name, runner=runner)
+
+
+def get_or_cycle_gemini_app_model(
+    *,
+    next_model: bool = False,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    cmd = ["model-next"] if next_model else ["model-read"]
+    return _run_ext_helper_command(
+        cmd,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        use_lease=bool(next_model),
+        runner=runner,
+    )
+
+
+def probe_gemini_app_view(
+    view: str,
+    *,
+    restore: bool = False,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    if view not in VALID_PROBE_VIEWS:
+        return {"ok": False, "status": "BLOCKED", "code": "invalid_view", "error": "Unsupported view: {}".format(view)}
+    args = ["view-probe", "--view", view]
+    if restore:
+        args.append("--restore")
+    return _run_ext_helper_command(
+        args,
+        helper_bin=helper_bin,
+        state_dir=state_dir,
+        platform_name=platform_name,
+        use_lease=True,
+        runner=runner,
+    )
+
+
+def run_gemini_app_chat(
+    prompt_text: str,
+    *,
+    temp_chat: bool = False,
+    timeout_sec: float = 120.0,
+    project_dir: Optional[Path] = None,
+    helper_bin: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    ext_vendor_dir: Optional[Path] = None,
+    auto_build_helper: bool = False,
+    platform_name: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Execute a sanitized ask-mode Gemini.app chat request with zero auto-retry."""
+    req_id = "chat-{}-{}".format(int(time.time()), uuid.uuid4().hex[:8])
+    empty_fg = {"name": "", "pid": None}
+
+    def _receipt(
+        *,
+        ok: bool,
+        status: str,
+        code: str = "",
+        error: str = "",
+        observed_mode: str = "unknown",
+        observed_model_label: str = "",
+        redaction_count: int = 0,
+        text: str = "",
+        fg_before: Optional[Dict[str, Any]] = None,
+        fg_after: Optional[Dict[str, Any]] = None,
+        temp_flag: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "ok": bool(ok),
+            "status": status,
+            "request_id": req_id,
+            "requested_mode": "ask",
+            "observed_mode": observed_mode,
+            "observed_model_label": observed_model_label,
+            "temp_chat": bool(temp_chat if temp_flag is None else temp_flag),
+            "redaction_count": int(redaction_count),
+            "text": text,
+            "foreground_before": dict(empty_fg if fg_before is None else fg_before),
+            "foreground_after": dict(empty_fg if fg_after is None else fg_after),
+            "auto_retried": False,
+        }
+        if code:
+            payload["code"] = code
+        if error:
+            payload["error"] = error
+        return payload
+
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "darwin":
+        return _receipt(ok=False, status="BLOCKED", code="unsupported_platform", error="macOS only")
+    try:
+        _check_recursion(env=env)
+    except GeminiAppPolicyError as exc:
+        return _receipt(ok=False, status="BLOCKED", code=exc.code, error=exc.message)
+    if not prompt_text or not prompt_text.strip():
+        return _receipt(ok=False, status="BLOCKED", code="empty_prompt", error="Prompt is empty")
+    try:
+        _check_ext_airgap(project_dir=project_dir)
+    except GeminiAppPolicyError as exc:
+        return _receipt(ok=False, status="BLOCKED", code=exc.code, error=exc.message)
+
+    san = _load_sanitizer()
+    redacted_prompt, redaction_count = san.redact_text(prompt_text)
+
+    h_bin = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_EXT_HELPER_BIN
+    if not h_bin.is_file():
+        if not auto_build_helper:
+            return _receipt(
+                ok=False,
+                status="BLOCKED",
+                code="helper_not_built",
+                error="Run build-ext-helper first",
+                redaction_count=redaction_count,
+            )
+        try:
+            build_ext_helper(ext_vendor_dir=ext_vendor_dir, helper_bin=h_bin, platform_name=plat, runner=runner)
+        except GeminiAppPolicyError as exc:
+            return _receipt(
+                ok=False,
+                status="BLOCKED",
+                code=exc.code,
+                error=exc.message,
+                redaction_count=redaction_count,
+            )
+
+    s_dir = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
+    prompts_dir = s_dir / "prompts"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(prompts_dir), 0o700)
+    prompt_file = prompts_dir / "{}.txt".format(req_id)
+    cmd = ["chat-send", "--prompt-file", str(prompt_file)]
+    if temp_chat:
+        cmd.append("--temp-chat")
+    cmd.extend(["--timeout", str(float(timeout_sec))])
+
+    fg_before = dict(empty_fg)
+    fg_after = dict(empty_fg)
+    try:
+        fd = os.open(str(prompt_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, redacted_prompt.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(str(prompt_file), 0o600)
+
+        with _ax_ui_lease(s_dir):
+            if runner is None:
+                fg_before = _get_foreground_app(platform_name=plat)
+            call_timeout = max(10.0, float(timeout_sec) + 15.0)
+            run_fn = runner if runner is not None else subprocess.run
+            try:
+                proc = run_fn(
+                    [str(h_bin)] + cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=call_timeout,
+                    env=dict(env) if env is not None else None,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                if runner is None:
+                    fg_after = _get_foreground_app(platform_name=plat)
+                return _receipt(
+                    ok=False,
+                    status="maybe_sent",
+                    code="timeout_expired",
+                    error="chat-send timed out",
+                    redaction_count=redaction_count,
+                    fg_before=fg_before,
+                    fg_after=fg_after,
+                )
+            if runner is None:
+                fg_after = _get_foreground_app(platform_name=plat)
+    finally:
+        try:
+            if prompt_file.exists() or prompt_file.is_symlink():
+                prompt_file.unlink()
+        except OSError:
+            pass
+
+    raw = (proc.stdout or "").strip()
+    data: Dict[str, Any] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw.splitlines()[-1])
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            data = {"ok": False, "status": "failed", "error": raw[:300]}
+    elif proc.returncode != 0:
+        data = {"ok": False, "status": "failed", "error": (proc.stderr or "empty helper output").strip()[:300]}
+
+    if "frontmost_before" in data and data.get("frontmost_before") not in (None, ""):
+        fg_before = _normalize_foreground(data.get("frontmost_before"))
+    if "frontmost_after" in data and data.get("frontmost_after") not in (None, ""):
+        fg_after = _normalize_foreground(data.get("frontmost_after"))
+
+    raw_status = str(data.get("status") or "").strip()
+    if raw_status in ("ok", "output_unverified", "focus_changed", "maybe_sent", "failed"):
+        status = raw_status
+    elif proc.returncode == 0 and data.get("ok"):
+        status = "ok"
+    else:
+        status = "failed"
+    ok = bool(proc.returncode == 0 and status == "ok" and bool(data.get("ok", True)))
+    return _receipt(
+        ok=ok,
+        status=status,
+        code="" if ok else str(data.get("code") or status),
+        error="" if ok else str(data.get("error") or (proc.stderr or "").strip()[:300]),
+        observed_mode=str(data.get("observed_mode") or "unknown"),
+        observed_model_label=str(data.get("model_label") or data.get("observed_model_label") or ""),
+        redaction_count=redaction_count,
+        text=str(data.get("text") or ""),
+        fg_before=fg_before,
+        fg_after=fg_after,
+        temp_flag=bool(data["temp_chat"]) if "temp_chat" in data else temp_chat,
+    )
 
 
 def get_gemini_app_health(
@@ -1281,6 +1857,7 @@ def get_gemini_app_health(
     vendor_dir: Optional[Path] = None,
     helper_bin: Optional[Path] = None,
     mounts_root: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
     probe_ax: bool = False,
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
@@ -1339,6 +1916,9 @@ def get_gemini_app_health(
         and helper_built
         and (ax_info is None or (ax_trusted and controls_ok and mounts_mode in ("exact", "parent")))
     )
+    s_dir = Path(state_dir).expanduser() if state_dir is not None else DEFAULT_STATE_DIR
+    m_root = Path(mounts_root).expanduser() if mounts_root is not None else None
+    slots_free = _count_free_pool_slots(s_dir, mounts_root=m_root)
     return {
         "available": available,
         "reason": reason,
@@ -1354,7 +1934,7 @@ def get_gemini_app_health(
         "app_running": running,
         "vendor_ok": vendor["ok"],
         "upstream_python": resolve_upstream_python(),
-        "slots_free": 0,
+        "slots_free": slots_free,
         "live_send_enabled": _LIVE_SEND_ENABLED,
         "auto_routing_eligible": False,
     }
@@ -1376,6 +1956,35 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--mounts-root", default=None)
         p.add_argument("--state-dir", default=None)
         p.add_argument("--json", action="store_true", default=True)
+    for name in ("build-ext-helper", "mode-status", "conversations"):
+        p = sub.add_parser(name)
+        p.add_argument("--bridge-root", default=argparse.SUPPRESS)
+        p.add_argument("--ext-helper-bin", default=None)
+        p.add_argument("--state-dir", default=None)
+        p.add_argument("--json", action="store_true", default=True)
+    p_models = sub.add_parser("models")
+    p_models.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_models.add_argument("--next", dest="next_model", action="store_true", default=False)
+    p_models.add_argument("--ext-helper-bin", default=None)
+    p_models.add_argument("--state-dir", default=None)
+    p_models.add_argument("--json", action="store_true", default=True)
+    p_probe = sub.add_parser("probe-view")
+    p_probe.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_probe.add_argument("--view", required=True, choices=VALID_PROBE_VIEWS)
+    p_probe.add_argument("--restore", action="store_true", default=False)
+    p_probe.add_argument("--ext-helper-bin", default=None)
+    p_probe.add_argument("--state-dir", default=None)
+    p_probe.add_argument("--json", action="store_true", default=True)
+    p_chat = sub.add_parser("chat")
+    p_chat.add_argument("--bridge-root", default=argparse.SUPPRESS)
+    p_chat.add_argument("--prompt", default=None)
+    p_chat.add_argument("--brief", default=None)
+    p_chat.add_argument("--temp-chat", action="store_true", default=False)
+    p_chat.add_argument("--dir", required=False)
+    p_chat.add_argument("--timeout", type=float, default=120.0)
+    p_chat.add_argument("--ext-helper-bin", default=None)
+    p_chat.add_argument("--state-dir", default=None)
+    p_chat.add_argument("--json", action="store_true", default=True)
     p_snap = sub.add_parser("snapshot-preview")
     p_snap.add_argument("--bridge-root", default=argparse.SUPPRESS)
     p_snap.add_argument("--dir", required=True)
@@ -1427,10 +2036,55 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             return _emit(res, 0)
         except GeminiAppPolicyError as exc:
             return _emit({"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}, 2)
+    if args.action == "build-ext-helper":
+        try:
+            res = build_ext_helper(helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", None))
+            return _emit(res, 0)
+        except GeminiAppPolicyError as exc:
+            return _emit({"ok": False, "status": "BLOCKED", "code": exc.code, "error": exc.message}, 2)
+    if args.action == "mode-status":
+        res = get_gemini_app_mode_status(
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "conversations":
+        res = list_gemini_app_conversations(
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "models":
+        res = get_or_cycle_gemini_app_model(
+            next_model=bool(args.next_model),
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "probe-view":
+        res = probe_gemini_app_view(
+            args.view,
+            restore=bool(args.restore),
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
+    if args.action == "chat":
+        chat_prompt = args.prompt or ""
+        if args.brief:
+            chat_prompt = Path(args.brief).expanduser().read_text(encoding="utf-8")
+        res = run_gemini_app_chat(
+            chat_prompt,
+            temp_chat=bool(args.temp_chat),
+            timeout_sec=float(args.timeout),
+            project_dir=Path(args.dir) if args.dir else None,
+            helper_bin=_root_or(args.ext_helper_bin, "bin/gemini-app-controls", DEFAULT_EXT_HELPER_BIN),
+            state_dir=_root_or(args.state_dir, "state", DEFAULT_STATE_DIR),
+        )
+        return _emit(res, 0 if res.get("ok") else 2)
     if args.action in ("check", "status"):
         st = get_gemini_app_health(
             helper_bin=_root_or(args.helper_bin, "bin/gemini-ax-helper", None),
             mounts_root=_root_or(args.mounts_root, "mounts", None),
+            state_dir=_root_or(args.state_dir, "state", None),
             probe_ax=(args.action == "check"),
         )
         return _emit({"status": "OK", "command": "gemini-app " + args.action, "gemini_app": st}, 0)
