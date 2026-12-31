@@ -1599,7 +1599,7 @@ private func handleChatSend(promptFile: String, tempChat: Bool, timeoutSec: Doub
     }
 
     let frontAfter = frontmostAppInfo()
-    if generationFinished && !lastExtracted.isEmpty {
+    if generationFinished {
         restoreRegularModeIfEnteredTemp()
     }
     let focusChanged = frontBefore.pid > 0 && frontAfter.pid > 0 && frontAfter.pid != frontBefore.pid
