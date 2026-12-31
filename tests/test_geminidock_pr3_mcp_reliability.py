@@ -1473,10 +1473,6 @@ class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
         self.assertIsNone(disk.get("snapshot"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestPR98Round2ReviewFixes(PR3BaseTest):
     def test_overlapping_upstream_deadlines_refcounted_patch_and_restore(self) -> None:
         fake_orig_calls = []
@@ -1677,3 +1673,139 @@ class TestPR98Round2ReviewFixes(PR3BaseTest):
             self.assertTrue(busy3)
         finally:
             mcp.register_ga_drain_controller(None)
+
+
+class TestPR98Round3ReviewFixes(PR3BaseTest):
+    def test_batch_wait_filters_blank_ids_with_env_overrides(self) -> None:
+        seen_ids = []
+
+        def _fake_get_job(jid, include_result=True):
+            seen_ids.append(jid)
+            return {"job_id": jid, "status": "done" if jid == "real-done" else "running"}
+
+        ctx = {"owner": "owner-A", "session_id": "sess-A", "env": {"PR3_BLANK_TEST_ENV": "1"}}
+        with mock.patch.object(autopilot, "get_job", side_effect=_fake_get_job):
+            out, is_err = self._jobs(
+                {"action": "wait", "job_ids": ["  ", "", " real-done ", "real-done", None, 7],
+                 "wait_mode": "all", "timeout_seconds": 0.5},
+                ctx=ctx,
+            )
+            self.assertFalse(is_err, out)
+            res = json.loads(out)
+            self.assertTrue(res.get("ok"), res)
+            self.assertFalse(res.get("timed_out"), res)
+            self.assertEqual(res.get("completed_ids"), ["real-done"])
+            self.assertEqual(res.get("pending_ids"), [])
+            self.assertEqual(list(res.get("jobs") or {}), ["real-done"])
+            self.assertTrue(seen_ids)
+            self.assertEqual(set(seen_ids), {"real-done"})
+
+            seen_ids.clear()
+            out2, is_err2 = self._jobs(
+                {"action": "wait", "job_ids": ["", "  ", "real-running"],
+                 "wait_mode": "any", "timeout_seconds": 0.3},
+                ctx=ctx,
+            )
+            self.assertFalse(is_err2, out2)
+            res2 = json.loads(out2)
+            self.assertTrue(res2.get("timed_out"), res2)
+            self.assertEqual(res2.get("completed_ids"), [])
+            self.assertEqual(res2.get("pending_ids"), ["real-running"])
+            self.assertEqual(set(seen_ids), {"real-running"})
+
+        out3, is_err3 = self._jobs({"action": "wait", "job_ids": ["", "   "]}, ctx=ctx)
+        self.assertTrue(is_err3, out3)
+        self.assertEqual(json.loads(out3).get("code"), "invalid_job_ids")
+
+    def test_toml_fallback_rejects_static_array_as_table_parent(self) -> None:
+        import tomllib
+
+        bad_texts = [
+            'servers = [{name = "one"}]\n[servers.tls]\nenabled = true\n',
+            'servers = [{name = "one"}]\n[servers.tls.deep]\nenabled = true\n',
+            'arr = []\n[arr.sub]\nx = 1\n',
+            'servers = [{name = "one"}]\n[[servers]]\nname = "two"\n',
+        ]
+        pol_dir = self.tmp / "proj_static_aot"
+        pol_dir.mkdir(parents=True, exist_ok=True)
+        pol_file = pol_dir / ".agy-bridge-policy.toml"
+        for text in bad_texts:
+            with self.subTest(text=text):
+                with self.assertRaises(tomllib.TOMLDecodeError):
+                    tomllib.loads(text)
+                with self.assertRaises(ValueError):
+                    mcp._PolicyTomlParser(text).parse()
+                pol_file.write_text(text, encoding="utf-8")
+                std_pol = mcp._read_ga_project_policy(pol_dir)
+                with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+                    fb_pol = mcp._read_ga_project_policy(pol_dir)
+                self.assertEqual(fb_pol, std_pol)
+                self.assertTrue(fb_pol["policy_unreadable"])
+                self.assertTrue(fb_pol["airgap"])
+
+    def test_toml_fallback_validates_and_types_timestamps(self) -> None:
+        import datetime
+        import tomllib
+
+        good = (
+            "airgap = false\n"
+            "last_updated = 2026-12-31 12:00:00Z\n"
+            "local_dt = 2026-12-31 12:00:00.123\n"
+            "offset_dt = 2026-12-31 12:00:00+05:30\n"
+            "local_d = 2026-12-31\n"
+            "local_t = 12:00:00\n"
+        )
+        fb = mcp._PolicyTomlParser(good).parse()
+        std = tomllib.loads(good)
+        self.assertIsInstance(fb["last_updated"], datetime.datetime)
+        self.assertIsInstance(fb["local_dt"], datetime.datetime)
+        self.assertIsInstance(fb["offset_dt"], datetime.datetime)
+        self.assertIs(type(fb["local_d"]), datetime.date)
+        self.assertIsInstance(fb["local_t"], datetime.time)
+        self.assertEqual(fb["last_updated"], std["last_updated"])
+        self.assertEqual(fb["local_dt"], std["local_dt"])
+        self.assertEqual(fb["offset_dt"], std["offset_dt"])
+        self.assertEqual(fb["local_d"], std["local_d"])
+        self.assertEqual(fb["local_t"], std["local_t"])
+
+        bad_values = [
+            "2026-12-31 25:00:00Z",
+            "2026-12-31 12:60:00Z",
+            "2026-02-30 12:00:00Z",
+            "2026-12-31T12:00:00+24:00",
+            "2026-12-31 12:00:00+00:60",
+            "25:00:00",
+            "12:60:00",
+            "2026-13-01",
+            "2026-02-29",
+        ]
+        pol_dir = self.tmp / "proj_ts"
+        pol_dir.mkdir(parents=True, exist_ok=True)
+        pol_file = pol_dir / ".agy-bridge-policy.toml"
+        for val in bad_values:
+            text = f"airgap = false\nstamp = {val}\n"
+            with self.subTest(val=val):
+                with self.assertRaises(tomllib.TOMLDecodeError):
+                    tomllib.loads(text)
+                with self.assertRaises(ValueError):
+                    mcp._PolicyTomlParser(text).parse()
+                pol_file.write_text(text, encoding="utf-8")
+                with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+                    fb_pol = mcp._read_ga_project_policy(pol_dir)
+                self.assertTrue(fb_pol["policy_unreadable"])
+                self.assertTrue(fb_pol["airgap"])
+
+        for tier_val in ("2026-12-31 12:00:00Z", "2026-12-31T12:00:00Z"):
+            text = f"tier = {tier_val}\n"
+            with self.subTest(tier=tier_val):
+                tomllib.loads(text)  # valid TOML, but not a string tier
+                pol_file.write_text(text, encoding="utf-8")
+                std_pol = mcp._read_ga_project_policy(pol_dir)
+                with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": None}):
+                    fb_pol = mcp._read_ga_project_policy(pol_dir)
+                self.assertEqual(fb_pol, std_pol)
+                self.assertTrue(fb_pol["policy_unreadable"])
+
+
+if __name__ == "__main__":
+    unittest.main()

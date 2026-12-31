@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency Python 3 stdio/UDS MCP server for agy-gemini-bridge (v3.5.0)."""
 from __future__ import annotations
-import argparse, atexit, contextlib, difflib, errno, hashlib, inspect, io, json, math, os, re, stat, sys, threading, time
+import argparse, atexit, contextlib, datetime, difflib, errno, hashlib, inspect, io, json, math, os, re, stat, sys, threading, time
 try:
     import fcntl as _fcntl
 except ImportError:
@@ -888,6 +888,7 @@ class _PolicyTomlParser:
         self.data: Dict[str, Any] = {}
         self.cur: Dict[str, Any] = self.data
         self.explicit_tables: set = set()
+        self.aot_lists: set = set()
 
     def _bad(self) -> None:
         raise ValueError("malformed TOML policy")
@@ -1050,6 +1051,22 @@ class _PolicyTomlParser:
             else:
                 return parts
 
+    def _dt_value(self, token: str) -> Any:
+        try:
+            if len(token) == 10:
+                return datetime.date.fromisoformat(token)
+            if "-" not in token:
+                return datetime.time.fromisoformat(token)
+            m_off = re.search(r"([+-])(\d{2}):(\d{2})$", token)
+            if m_off and (int(m_off.group(2)) > 23 or int(m_off.group(3)) > 59):
+                self._bad()
+            iso = token[:10] + "T" + token[11:] if token[10] == " " else token.replace("t", "T", 1)
+            if iso.endswith(("Z", "z")):
+                iso = iso[:-1] + "+00:00"
+            return datetime.datetime.fromisoformat(iso)
+        except ValueError:
+            self._bad()
+
     def _bare_token(self) -> Any:
         start = self.i
         while self.i < self.n and self.s[self.i] not in " \t\r\n,]}#":
@@ -1063,7 +1080,7 @@ class _PolicyTomlParser:
                 self.i += 1
             combined = f"{tok} {self.s[tstart:self.i]}"
             if _TOML_DT_RE.match(combined) and ":" in combined[11:]:
-                return combined
+                return self._dt_value(combined)
             self.i = saved_i
         if tok == "true":
             return True
@@ -1074,7 +1091,7 @@ class _PolicyTomlParser:
         if _TOML_FLOAT_RE.match(tok):
             return float(tok.replace("_", ""))
         if _TOML_DT_RE.match(tok):
-            return tok
+            return self._dt_value(tok)
         self._bad()
 
     def _store(self, tbl: Dict[str, Any], path: list, val: Any) -> None:
@@ -1159,7 +1176,7 @@ class _PolicyTomlParser:
                 nxt = {}
                 cur[part] = nxt
             if isinstance(nxt, list):
-                if not nxt or not isinstance(nxt[-1], dict):
+                if id(nxt) not in self.aot_lists or not nxt or not isinstance(nxt[-1], dict):
                     self._bad()
                 resolved.append((part, len(nxt) - 1))
                 cur = nxt[-1]
@@ -1174,7 +1191,8 @@ class _PolicyTomlParser:
             if lst is None:
                 lst = []
                 cur[last] = lst
-            if not isinstance(lst, list):
+                self.aot_lists.add(id(lst))
+            if not isinstance(lst, list) or id(lst) not in self.aot_lists:
                 self._bad()
             ntbl: Dict[str, Any] = {}
             lst.append(ntbl)
@@ -2504,7 +2522,7 @@ def _handle_jobs_tool(args: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
                 ga_ids.add(cid)
         if ga_ids:
             return _wait_mixed_ga_jobs_batch(clean_ids, wm, args, b_root_j, ctx_j, autopilot, ga_ids)
-        mr = _wait_legacy_jobs_batch_scoped(autopilot, [str(x) for x in jids], wm, _cap_mcp_wait_seconds(args.get("timeout_seconds")), bool(args.get("include_full_text", False)), ctx_j)
+        mr = _wait_legacy_jobs_batch_scoped(autopilot, clean_ids, wm, _cap_mcp_wait_seconds(args.get("timeout_seconds")), bool(args.get("include_full_text", False)), ctx_j)
         if isinstance(mr, dict) and mr.get("ok") and isinstance(mr.get("jobs"), dict):
             _record_batch_consume_events(mr["jobs"])
         return _json_resp(mr, not bool(mr.get("ok")))
