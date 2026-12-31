@@ -1164,5 +1164,137 @@ class TestDotAstraFinalNineFixes(PR3BaseTest):
         self.assertEqual(mcp.shutdown_gemini_app_workers(timeout_s=1.0), {"ok": True, "active_workers": 0})
 
 
+class TestDotAstraFinalFourEdgeCases(PR3BaseTest):
+    def test_followup_latest_gen_blocks_older_job_and_all_entrypoints_reject(self) -> None:
+        now = time.time()
+        self._write_prepared(
+            "ga-old-succ", state="SUCCEEDED", status="done", conv_id="conv-gen", task_id="task-gen",
+            created_ts=now - 200.0, updated_ts=now - 100.0, state_history=["PREPARED", "SENT", "RUNNING", "SUCCEEDED"],
+        )
+        self._write_prepared(
+            "ga-new-ms", state="MAYBE_SENT", status="maybe_sent", conv_id="conv-gen", task_id="task-gen",
+            created_ts=now - 90.0, updated_ts=now - 50.0, state_history=["PREPARED", "SENT", "RUNNING", "MAYBE_SENT"],
+        )
+        self._write_prepared("ga-only-ms", state="MAYBE_SENT", status="maybe_sent", conv_id="conv-ms-only", task_id="t-ms-only")
+        self._write_prepared("ga-succ-empty-conv", state="SUCCEEDED", status="done", conv_id="", task_id="t-empty-succ")
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "conv-gen"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        for key, val in (("job_id", "ga-old-succ"), ("conv_id", "conv-gen"), ("task_id", "task-gen")):
+            with self.subTest(entry=key, target="latest-maybe-sent"):
+                out, is_err = self._run({"prompt": "follow", "mode": "gemini-app", key: val}, ctx=ctx)
+                self.assertTrue(is_err, out)
+                self.assertIn("followup_binding_mismatch", out)
+        for key, val in (("conv_id", "conv-ms-only"), ("task_id", "t-ms-only")):
+            with self.subTest(entry=key, target="direct-maybe-sent"):
+                out, is_err = self._run({"prompt": "follow", "mode": "gemini-app", key: val}, ctx=ctx)
+                self.assertTrue(is_err, out)
+                self.assertIn("followup_binding_mismatch", out)
+        out_empty, err_empty = self._run({"prompt": "follow", "mode": "gemini-app", "task_id": "t-empty-succ"}, ctx=ctx)
+        self.assertTrue(err_empty, out_empty)
+        self.assertIn("followup_binding_mismatch:conv_id", out_empty)
+        runner.assert_not_called()
+
+    def test_write_cap_256kib_readable_truncated_and_mismatch_scrubs_result(self) -> None:
+        big_p = mcp._gemini_app_job_path(self.b_root, "ga-big-result")
+        orig_text = "é" * (300 * 1024)
+        mcp._write_json_0600(big_p, {"job_id": "ga-big-result", "state": "SUCCEEDED", "result": orig_text})
+        self.assertLessEqual(big_p.stat().st_size, 256 * 1024)
+        read_back = mcp._read_json_file(big_p)
+        self.assertIsNotNone(read_back)
+        self.assertTrue(read_back["result_truncated"])
+        self.assertEqual(read_back["result_orig_bytes"], len(orig_text.encode("utf-8")))
+        self.assertTrue(read_back["result"])
+        self.assertLessEqual(len(big_p.read_bytes()), 256 * 1024)
+
+        with self.assertRaises(ValueError):
+            mcp._write_json_0600(big_p, {"job_id": "ga-big-result", "result": "small", "pad": "x" * (300 * 1024)})
+        self.assertTrue(mcp._read_json_file(big_p)["result_truncated"])
+
+        for tag, reply, exp_code in (
+            ("conv", {"ok": True, "status": "ok", "conv_id": "c-other", "task_id": "t-mm", "result": "SECRET CONV"}, "conv_id_mismatch"),
+            ("task", {"ok": True, "status": "ok", "conv_id": "c-mm", "task_id": "t-other", "result": "SECRET TASK"}, "task_id_mismatch"),
+        ):
+            jid = f"ga-mm-scrub-{tag}"
+            self._write_prepared(jid, conv_id="c-mm", task_id="t-mm")
+            runner = mock.Mock(return_value=reply)
+            fin = mcp._execute_gemini_app_job(self.b_root, jid, {"prompt": "x", "conv_id": "c-mm", "task_id": "t-mm"}, runner=runner)
+            self.assertEqual(fin["state"], "FAILED")
+            self.assertEqual(fin["code"], exp_code)
+            self.assertNotIn("result", fin)
+            disk = json.loads(mcp._gemini_app_job_path(self.b_root, jid).read_text(encoding="utf-8"))
+            self.assertNotIn("result", disk)
+
+    def test_non_dict_guard_config_fails_closed(self) -> None:
+        for bad in ([], "bad", 42):
+            with self.subTest(bad=bad):
+                m_bad = mcp._merge_gemini_app_guard_cfg(bad, autopilot)
+                self.assertTrue(m_bad["airgap"])
+                self.assertTrue(m_bad["policy_unreadable"])
+                self.assertEqual(m_bad["gemini_app"], {"enabled": False})
+
+        for raw_text in ("[]", '"bad"'):
+            self.guard_path.write_text(raw_text, encoding="utf-8")
+            merged_disk = mcp._merge_gemini_app_guard_cfg({"gemini_app": {"enabled": True}}, autopilot)
+            self.assertTrue(merged_disk["airgap"])
+            self.assertTrue(merged_disk["policy_unreadable"])
+            self.assertFalse(merged_disk["gemini_app"]["enabled"])
+        self.guard_path.unlink(missing_ok=True)
+
+        with mock.patch("_bridge_util.load_guard_config_file", return_value=[]):
+            merged_lgcf = mcp._merge_gemini_app_guard_cfg({"gemini_app": {"enabled": True}}, autopilot)
+            self.assertTrue(merged_lgcf["airgap"])
+            self.assertTrue(merged_lgcf["policy_unreadable"])
+            self.assertFalse(merged_lgcf["gemini_app"]["enabled"])
+
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-x"})
+        ctx = {"gemini_app_dispatcher": runner, **self.ctx_a}
+        self.guard_path.write_text("[]", encoding="utf-8")
+        out_disk, err_disk = self._run({"prompt": "x", "mode": "gemini-app"}, ctx=ctx, platform_name="darwin")
+        self.assertTrue(err_disk, out_disk)
+        self.assertEqual(json.loads(out_disk)["code"], "policy_unreadable")
+        self.guard_path.unlink(missing_ok=True)
+
+        with mock.patch.object(autopilot, "load_autopilot_config", side_effect=[{"gemini_app": {"enabled": True}}, []]):
+            out_hot, err_hot = self._run({"prompt": "hot", "mode": "gemini-app"}, ctx=ctx, platform_name="darwin")
+        self.assertTrue(err_hot, out_hot)
+        self.assertEqual(json.loads(out_hot)["code"], "policy_unreadable")
+        runner.assert_not_called()
+
+    def test_post_fsync_delay_deadline_aborts_and_missing_bound_id_maybe_sent(self) -> None:
+        clock = {"t": 1000.0}
+        orig_start = threading.Thread.start
+
+        def _hb_start_then_cross_deadline(t):
+            orig_start(t)
+            if str(t.name).startswith("hb-"):
+                clock["t"] = 1050.0
+
+        self._write_prepared("ga-postfsync-dl")
+        runner = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-x"})
+        with mock.patch("time.monotonic", side_effect=lambda: clock["t"]), mock.patch.object(threading.Thread, "start", _hb_start_then_cross_deadline):
+            fin = mcp._execute_gemini_app_job(
+                self.b_root, "ga-postfsync-dl", {"prompt": "x"},
+                runner=runner, pool_busy_fn=lambda: False, sleep_fn=lambda _s: None, deadline=1050.0,
+            )
+        self.assertEqual(fin["state"], "FAILED")
+        self.assertEqual(fin["code"], "pre_submit_deadline_exceeded")
+        self.assertEqual(fin["state_history"], ["PREPARED", "SENT", "RUNNING", "FAILED"])
+        runner.assert_not_called()
+
+        self._write_prepared("ga-miss-conv", conv_id="c-bound-m", task_id=None)
+        r_no_conv = mock.Mock(return_value={"ok": True, "status": "ok", "result": "reply without conv"})
+        fin_c = mcp._execute_gemini_app_job(self.b_root, "ga-miss-conv", {"prompt": "x", "conv_id": "c-bound-m"}, runner=r_no_conv)
+        self.assertEqual(fin_c["state"], "MAYBE_SENT")
+        self.assertEqual(fin_c["code"], "missing_bound_id_in_reply")
+
+        self._write_prepared("ga-miss-task", conv_id="c-bound-t", task_id="t-bound-m")
+        r_no_task = mock.Mock(return_value={"ok": True, "status": "ok", "conv_id": "c-bound-t", "result": "reply without task"})
+        fin_t = mcp._execute_gemini_app_job(
+            self.b_root, "ga-miss-task", {"prompt": "x", "conv_id": "c-bound-t", "task_id": "t-bound-m"}, runner=r_no_task
+        )
+        self.assertEqual(fin_t["state"], "MAYBE_SENT")
+        self.assertEqual(fin_t["code"], "missing_bound_id_in_reply")
+
+
 if __name__ == "__main__":
     unittest.main()

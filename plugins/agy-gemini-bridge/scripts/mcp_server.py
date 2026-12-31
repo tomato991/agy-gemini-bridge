@@ -363,9 +363,9 @@ def _handle_autopilot_tool(args: Dict[str, Any]) -> Tuple[str, bool]:
     return _json_resp(handlers[act]()) if act in handlers else (_fmt_err(f"Unknown autopilot action: {act!r}", "Valid actions: on, off, status, pools, hybrid, enforce, advisory, sensitivity, daemon_start, daemon_stop, daemon_reset."), True)
 
 def _merge_gemini_app_guard_cfg(cfg: Dict[str, Any], ap_mod: Any) -> Dict[str, Any]:
-    out = dict(cfg or {})
+    out = dict(cfg) if isinstance(cfg, dict) else {}
     raw: Dict[str, Any] = {}
-    unreadable = False
+    unreadable = cfg is not None and not isinstance(cfg, dict)
     try:
         gp = ap_mod.guard_config_path()
         gpath = Path(str(gp)).expanduser() if gp else None
@@ -378,12 +378,16 @@ def _merge_gemini_app_guard_cfg(cfg: Dict[str, Any], ap_mod: Any) -> Dict[str, A
         else:
             from _bridge_util import load_guard_config_file as _lgcf
             loaded = _lgcf(gp) if gp else {}
-            raw = loaded if isinstance(loaded, dict) else {}
+            if isinstance(loaded, dict):
+                raw = loaded
+            else:
+                unreadable = True
     except Exception:
         unreadable = True
     if unreadable:
         out["airgap"] = True
         out["policy_unreadable"] = True
+        out["gemini_app"] = {"enabled": False}
         return out
     if "gemini_app" in raw:
         if isinstance(raw["gemini_app"], dict):
@@ -549,7 +553,26 @@ def _ga_worker_lock_held(jpath: Path) -> bool:
 
 def _write_json_0600(path: Path, data: Dict[str, Any]) -> None:
     path = Path(path)
+    cap = 256 * 1024
     raw = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    if len(raw) > cap and isinstance(data, dict) and "result" in data:
+        data = dict(data)
+        res = data.get("result")
+        orig_str = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, default=str)
+        data["result_orig_bytes"] = len(orig_str.encode("utf-8"))
+        data["result_truncated"] = True
+        lo, hi = 0, len(orig_str)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            data["result"] = orig_str[:mid]
+            if len(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")) <= cap:
+                lo = mid
+            else:
+                hi = mid - 1
+        data["result"] = orig_str[:lo]
+        raw = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        if len(raw) > cap:
+            raise ValueError("job record exceeds 256 KiB write cap")
     dfd = _open_jobs_dir_fd(path.parent, create=True)
     tmp_name = f".{path.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     fd = -1
@@ -653,17 +676,32 @@ def _find_gemini_app_followup_record(bridge_root: Path, conv_id: Optional[str] =
     return None
 
 
-def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], session_hash: str, owner: str, ga_mode: str, task_id: Optional[str] = None, job_id: Optional[str] = None) -> Optional[str]:
+def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], session_hash: str, owner: str, ga_mode: str, task_id: Optional[str] = None, job_id: Optional[str] = None, project: Optional[str] = None, snapshot: Optional[str] = None) -> Optional[str]:
     if not conv_id and not task_id and not job_id:
         return None
+    with _GA_LOCK:
+        candidates = [r for r in _list_gemini_app_job_records(bridge_root) if r.get("channel") == "gemini-app"]
+        for r in candidates:
+            if (job_id and str(r.get("job_id") or "") == str(job_id)) or (conv_id and r.get("conv_id") == conv_id) or (task_id and r.get("task_id") == task_id):
+                _reconcile_gemini_app_job_locked(_gemini_app_job_path(bridge_root, str(r.get("job_id") or "")), r)
     rec = _find_gemini_app_followup_record(bridge_root, conv_id, task_id, job_id=job_id)
     if rec is None:
         return "followup_missing_prior_record: no prior gemini-app record found for conv_id/task_id/job_id followup binding"
-    if job_id:
-        if str(rec.get("state") or "").upper() != "SUCCEEDED":
-            return "followup_binding_mismatch:state"
-        if not str(rec.get("conv_id") or "").strip():
-            return "followup_binding_mismatch:conv_id"
+    all_recs = [r for r in _list_gemini_app_job_records(bridge_root) if r.get("channel") == "gemini-app"]
+    conv_keys = {str(x) for x in (conv_id, rec.get("conv_id")) if x}
+    task_keys = {str(x) for x in (task_id, rec.get("task_id")) if x}
+    for field, keys in (("conv_id", conv_keys), ("task_id", task_keys)):
+        for key in keys:
+            sharing = [r for r in all_recs if str(r.get(field) or "") == key]
+            if sharing and str(sharing[0].get("state") or "").upper() in ("MAYBE_SENT", "RUNNING", "SENT", "PREPARED"):
+                st_latest = str(sharing[0].get("state") or "").upper()
+                if st_latest in ("RUNNING", "SENT", "PREPARED"):
+                    return f"followup_in_flight: latest job sharing {field} is {st_latest}"
+                return "followup_binding_mismatch:state:latest_not_succeeded"
+    if str(rec.get("state") or "").upper() != "SUCCEEDED":
+        return "followup_binding_mismatch:state"
+    if not str(rec.get("conv_id") or "").strip():
+        return "followup_binding_mismatch:conv_id"
     if not session_hash:
         return "followup_missing_binding:session_hash"
     if not owner:
@@ -680,6 +718,12 @@ def _validate_gemini_app_followup(bridge_root: Path, *, conv_id: Optional[str], 
         return "followup_binding_mismatch:owner"
     if task_id and str(rec.get("task_id") or "") != str(task_id):
         return "followup_binding_mismatch:task_id"
+    rec_proj = rec.get("project") or rec.get("project_dir")
+    rec_snap = rec.get("snapshot") or rec.get("snapshot_id")
+    if project and rec_proj and str(project) != str(rec_proj):
+        return "followup_binding_mismatch:project"
+    if snapshot and rec_snap and str(snapshot) != str(rec_snap):
+        return "followup_binding_mismatch:snapshot"
     prior_mode = str(rec.get("mode") or "readonly").strip().lower()
     if prior_mode == "readonly" and ga_mode == "edit":
         return "followup_mode_escalation_denied:readonly->edit"
@@ -915,34 +959,38 @@ def _ga_worker_alive(jpath: Path, rec: Dict[str, Any]) -> bool:
 
 def _reconcile_gemini_app_job(jpath: Path, rec: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     with _GA_LOCK, _ga_jobs_flock(Path(jpath).parent):
-        cur = _read_json_file(jpath) or (dict(rec) if isinstance(rec, dict) else None)
-        if not isinstance(cur, dict):
-            return {}
-        st = str(cur.get("state") or "").upper()
-        now = time.time()
-        if st in ("SENT", "RUNNING"):
-            alive = _ga_worker_alive(jpath, cur)
-            if st == "RUNNING" and cur.get("upstream_running") is True:
-                ttl = _ga_num(cur.get("lease_ttl_s") or _GA_LEASE_TTL_S)
-                hb = _ga_num(cur.get("heartbeat_ts") or cur.get("updated_ts"))
-                lease_expired = (now - hb) > max(1.0, ttl)
-                if not lease_expired or alive:
-                    return cur
-                return _set_ga_state_unlocked(jpath, "MAYBE_SENT", code="orphan_running_worker_dead", error=cur.get("error") or "orphan_running_worker_dead", recovered=True, auto_retried=None, retry_status="UNKNOWN", retry_count=0, completed_ts=now)
-            if not alive:
-                fields: Dict[str, Any] = {"error": cur.get("error") or "recovered_post_send_interrupted", "recovered": True, "auto_retried": None, "retry_status": "UNKNOWN", "retry_count": 0, "completed_ts": now}
-                if st == "RUNNING":
-                    fields["code"] = "orphan_running_worker_dead"
-                return _set_ga_state_unlocked(jpath, "MAYBE_SENT", **fields)
-        elif st == "PREPARED":
-            if not _ga_worker_alive(jpath, cur):
-                wpid = cur.get("worker_pid")
-                has_pid = isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0
-                ttl = _ga_num(cur.get("lease_ttl_s") or _GA_LEASE_TTL_S)
-                age = now - _ga_num(cur.get("updated_ts") or cur.get("created_ts"))
-                if has_pid or age > max(1.0, ttl):
-                    return _set_ga_state_unlocked(jpath, "FAILED", code="pre_submit_aborted", error="pre_submit_aborted", auto_retried=False, retry_count=0, completed_ts=now, upstream_retry_policy=cur.get("upstream_retry_policy") or "not_dispatched")
-        return cur
+        return _reconcile_gemini_app_job_locked(jpath, rec)
+
+
+def _reconcile_gemini_app_job_locked(jpath: Path, rec: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    cur = _read_json_file(jpath) or (dict(rec) if isinstance(rec, dict) else None)
+    if not isinstance(cur, dict):
+        return {}
+    st = str(cur.get("state") or "").upper()
+    now = time.time()
+    if st in ("SENT", "RUNNING"):
+        alive = _ga_worker_alive(jpath, cur)
+        if st == "RUNNING" and cur.get("upstream_running") is True:
+            ttl = _ga_num(cur.get("lease_ttl_s") or _GA_LEASE_TTL_S)
+            hb = _ga_num(cur.get("heartbeat_ts") or cur.get("updated_ts"))
+            lease_expired = (now - hb) > max(1.0, ttl)
+            if not lease_expired or alive:
+                return cur
+            return _set_ga_state_unlocked(jpath, "MAYBE_SENT", code="orphan_running_worker_dead", error=cur.get("error") or "orphan_running_worker_dead", recovered=True, auto_retried=None, retry_status="UNKNOWN", retry_count=0, completed_ts=now)
+        if not alive:
+            fields: Dict[str, Any] = {"error": cur.get("error") or "recovered_post_send_interrupted", "recovered": True, "auto_retried": None, "retry_status": "UNKNOWN", "retry_count": 0, "completed_ts": now}
+            if st == "RUNNING":
+                fields["code"] = "orphan_running_worker_dead"
+            return _set_ga_state_unlocked(jpath, "MAYBE_SENT", **fields)
+    elif st == "PREPARED":
+        if not _ga_worker_alive(jpath, cur):
+            wpid = cur.get("worker_pid")
+            has_pid = isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0
+            ttl = _ga_num(cur.get("lease_ttl_s") or _GA_LEASE_TTL_S)
+            age = now - _ga_num(cur.get("updated_ts") or cur.get("created_ts"))
+            if has_pid or age > max(1.0, ttl):
+                return _set_ga_state_unlocked(jpath, "FAILED", code="pre_submit_aborted", error="pre_submit_aborted", auto_retried=False, retry_count=0, completed_ts=now, upstream_retry_policy=cur.get("upstream_retry_policy") or "not_dispatched")
+    return cur
 
 
 def _recover_gemini_app_jobs(b_root: Path) -> list:
@@ -1155,6 +1203,11 @@ def _execute_gemini_app_job(
         ttl_s = _GA_LEASE_TTL_S
         hb_t = threading.Thread(target=_ga_heartbeat_loop, args=(jpath, hb_stop, min(5.0, max(0.5, ttl_s / 4.0))), daemon=True, name=f"hb-{job_id[-6:]}")
         hb_t.start()
+        rem_budget = dl - time.monotonic()
+        if rem_budget <= 0.0:
+            hb_stop.set()
+            hb_t.join(timeout=2.0)
+            return _set_ga_state(jpath, "FAILED", code="pre_submit_deadline_exceeded", error="pre_submit_deadline_exceeded", pool_busy_retries=retries, auto_retried=False, retry_count=0, completed_ts=time.time(), upstream_retry_policy="not_dispatched")
         req_run = dict(req)
         req_run["timeout_seconds"] = rem_budget
         req_run["remaining_timeout_s"] = rem_budget
@@ -1177,6 +1230,7 @@ def _execute_gemini_app_job(
         ret_conv = out.get("conv_id") if isinstance(out, dict) else None
         if bound_conv and ret_conv and str(bound_conv) != str(ret_conv):
             fields.pop("conv_id", None)
+            fields.pop("result", None)
             target = "FAILED"
             fields["code"] = "conv_id_mismatch"
             fields["error"] = "followup_conv_id_mismatch: runner returned conv_id different from bound conversation"
@@ -1185,9 +1239,17 @@ def _execute_gemini_app_job(
         ret_task = out.get("task_id") if isinstance(out, dict) else None
         if bound_task and ret_task and str(bound_task) != str(ret_task):
             fields.pop("task_id", None)
+            fields.pop("result", None)
             target = "FAILED"
             fields["code"] = "task_id_mismatch"
             fields["error"] = "followup_task_id_mismatch: runner returned task_id different from bound task"
+            fields["completed_ts"] = time.time()
+        if target == "SUCCEEDED" and ((bound_conv and not ret_conv) or (bound_task and not ret_task)):
+            target = "MAYBE_SENT"
+            fields["code"] = "missing_bound_id_in_reply"
+            fields["error"] = "missing_bound_id_in_reply: runner omitted bound conv_id or task_id"
+            fields["auto_retried"] = None
+            fields["retry_status"] = "UNKNOWN"
             fields["completed_ts"] = time.time()
         return _set_ga_state(jpath, target, **fields)
 
@@ -1419,8 +1481,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
         try:
             with _scoped_ctx_env(c):
                 loaded_cfg = ap.load_autopilot_config()
-            if isinstance(loaded_cfg, dict):
-                fresh_cfg = loaded_cfg
+            fresh_cfg = loaded_cfg
         except Exception:
             fresh_cfg = {**fresh_cfg, "policy_unreadable": True, "airgap": True}
         cfg_now = _merge_gemini_app_guard_cfg(fresh_cfg, ap)
@@ -1461,7 +1522,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
         if active_workers >= max_w:
             return _json_resp({"ok": False, "error": "gemini_app_workers_busy", "code": "gemini_app_workers_busy", "max_workers": max_w}, is_error=True)
         with _ga_jobs_flock(_gemini_app_jobs_dir(b_root)):
-            ferr = _validate_gemini_app_followup(b_root, conv_id=conv_id_arg, task_id=task_id_arg, job_id=job_id_follow, session_hash=shash, owner=owner, ga_mode=ga_mode)
+            ferr = _validate_gemini_app_followup(b_root, conv_id=conv_id_arg, task_id=task_id_arg, job_id=job_id_follow, session_hash=shash, owner=owner, ga_mode=ga_mode, project=p.get("project"), snapshot=args.get("snapshot") or args.get("snapshot_id"))
             if ferr is not None:
                 return _json_resp({"ok": False, "error": ferr, "code": ferr.split(":")[0], "channel": "gemini-app"}, is_error=True)
             prior_rec = _find_gemini_app_followup_record(b_root, conv_id=conv_id_arg, task_id=task_id_arg, job_id=job_id_follow)
@@ -1482,7 +1543,7 @@ def _handle_gemini_app_run(p: Dict[str, Any], args: Dict[str, Any], ctx: Optiona
                             return _json_resp({"ok": False, "error": "followup_in_flight: a live job is active on this conv_id", "code": "followup_in_flight", "conv_id": eff_conv_id}, is_error=True)
             rec: Dict[str, Any] = {
                 "job_id": jid, "channel": "gemini-app", "mode": ga_mode, "session_hash": shash, "owner": owner,
-                "task_id": eff_task_id, "conv_id": eff_conv_id,
+                "task_id": eff_task_id, "conv_id": eff_conv_id, "project": p.get("project"),
                 "state": "PREPARED", "status": "running", "state_history": ["PREPARED"],
                 "auto_retried": None, "retry_status": "UNKNOWN", "retry_count": 0, "upstream_retry_policy": u_policy,
                 "timeout_seconds": timeout_s_total, "timeout_min": timeout_min_val,
