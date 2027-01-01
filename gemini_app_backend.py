@@ -1932,6 +1932,23 @@ def _check_ext_airgap(project_dir: Optional[Path] = None) -> None:
             raise GeminiAppPolicyError("airgap_blocked", "airgap=true forbids Gemini.app chat dispatch")
 
 
+def _check_brief_airgap(brief_path: Path) -> Optional[str]:
+    """Walk brief ancestors for an airgap policy file before CLI media/agent dispatch."""
+    cur = Path(brief_path).expanduser().resolve().parent
+    for _ in range(32):
+        pol_path = cur / ".agy-bridge-policy.toml"
+        if pol_path.exists() or pol_path.is_symlink():
+            try:
+                _check_ext_airgap(project_dir=cur)
+            except GeminiAppPolicyError as exc:
+                return exc.code
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
 def _run_ext_helper_command(
     sub_args: Sequence[str],
     *,
@@ -2747,6 +2764,23 @@ def _run_mva_submission(
 
         run_fn = runner if runner is not None else subprocess.run
         with _ax_ui_lease(s_dir):
+            if submit:
+                reservation = dict(receipt)
+                reservation.update({
+                    "ok": False,
+                    "status": "MAYBE_SENT",
+                    "code": "submission_in_flight",
+                    "error": "Submission in flight",
+                    "submitted": True,
+                    "dry_run": False,
+                    "auto_retried": False,
+                })
+                try:
+                    _write_mva_receipt(s_dir, tid, reservation, allow_overwrite=False)
+                except GeminiAppPolicyError as exc:
+                    return _mva_block(receipt, exc.code, exc.message)
+                except Exception as exc:
+                    return _mva_block(receipt, "receipt_reservation_failed", str(exc)[:300])
             if runner is None:
                 fg_before = _get_foreground_app(platform_name=plat)
             try:
@@ -2855,7 +2889,7 @@ def _run_mva_submission(
 
     if persist:
         try:
-            _write_mva_receipt(s_dir, tid, receipt)
+            _write_mva_receipt(s_dir, tid, receipt, allow_overwrite=True)
             receipt["receipt_persisted"] = True
         except Exception as exc:
             receipt["receipt_persisted"] = False
@@ -2959,6 +2993,7 @@ def run_gemini_app_agent(
     task_id: Optional[str] = None,
     mounts_root: Optional[Path] = None,
     manifests_root: Optional[Path] = None,
+    mounts_connected: Optional[bool] = None,
     helper_bin: Optional[Path] = None,
     state_dir: Optional[Path] = None,
     platform_name: Optional[str] = None,
@@ -2971,6 +3006,7 @@ def run_gemini_app_agent(
     nonce = uuid.uuid4().hex[:12]
     tid = task_id if task_id is not None else "agent-{}-{}".format(int(time.time()), uuid.uuid4().hex[:8])
     redacted, redactions = _load_sanitizer().redact_text(brief_text or "")
+    plat = platform_name if platform_name is not None else sys.platform
 
     def _agent_fields(rcpt: Dict[str, Any]) -> Dict[str, Any]:
         rcpt["connectors_allowed"] = list(connectors or ())
@@ -2982,26 +3018,61 @@ def run_gemini_app_agent(
         rcpt = _agent_fields(_mva_base_receipt(task_id=tid if isinstance(tid, str) else "invalid", capability="agent", allow_focus=allow_focus, nonce=nonce, redaction_count=redactions))
         return _mva_block(rcpt, code, msg)
 
+    if plat != "darwin":
+        return _early_block("unsupported_platform", "macOS only")
+    try:
+        _check_recursion(env=env)
+    except GeminiAppPolicyError as exc:
+        return _early_block(exc.code, exc.message)
+    if not brief_text or not brief_text.strip():
+        return _early_block("empty_prompt", "Brief text is empty")
+    try:
+        ts = float(timeout_sec)
+    except (TypeError, ValueError):
+        return _early_block("invalid_timeout", "timeout_sec must be a positive number")
+    if not (0 < ts <= 3600):
+        return _early_block("invalid_timeout", "timeout_sec must be in (0, 3600]")
+    h_bin = Path(helper_bin).expanduser() if helper_bin is not None else DEFAULT_EXT_HELPER_BIN
+    if not h_bin.is_file():
+        return _early_block("helper_not_built", "Run build-ext-helper first")
     if mode not in VALID_AGENT_MODES:
         return _early_block("unsupported_agent_mode", "Expected one of: {}".format(", ".join(VALID_AGENT_MODES)))
     for c in connectors or ():
         if not isinstance(c, str) or not _CONNECTOR_NAME_RE.fullmatch(c):
             return _early_block("invalid_connector", "Invalid connector name: {}".format(c))
-    try:
-        validate_project_dir(project_dir, home_dir=home_dir, remotes_override=remotes_override)
-        _check_ext_airgap(project_dir=project_dir)
-    except GeminiAppPolicyError as exc:
-        return _early_block(exc.code, exc.message)
     mention_err = _check_at_mentions(brief_text, connectors)
     if mention_err is None:
         mention_err = _check_at_mentions(redacted, connectors)
     if mention_err is not None:
         return _early_block(mention_err, "Unauthorized or invalid '@' mention in agent brief")
+    try:
+        validate_project_dir(project_dir, env=env, home_dir=home_dir, remotes_override=remotes_override)
+        _check_ext_airgap(project_dir=project_dir)
+    except GeminiAppPolicyError as exc:
+        return _early_block(exc.code, exc.message)
 
     prompt_body = redacted
     snapshot_id: Optional[str] = None
     snapshot_manifest_sha256: Optional[str] = None
+    snap: Dict[str, Any] = {}
     if submit:
+        effective_mounts_root = (mounts_root if mounts_root is not None else DEFAULT_MOUNTS_ROOT).expanduser()
+        if mounts_connected is False:
+            return _early_block("mounts_not_connected", "Gemini.app mounts folder is not connected")
+        if mounts_connected is None and runner is None:
+            ax_candidates: List[Path] = []
+            if helper_bin is not None:
+                ax_candidates.append(h_bin.parent / "gemini-ax-helper")
+            ax_candidates.append(DEFAULT_HELPER_BIN)
+            ax_bin = next((candidate for candidate in ax_candidates if candidate.is_file()), None)
+            probe: Dict[str, Any] = {}
+            if ax_bin is not None:
+                try:
+                    probe = probe_ax_controls(ax_bin, mounts_root=effective_mounts_root)
+                except Exception:
+                    probe = {}
+            if probe.get("mounts_folder_mode") not in ("exact", "parent"):
+                return _early_block("mounts_not_connected", "Gemini.app mounts folder is not connected")
         s_dir_submit = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
         if _mva_receipt_exists(s_dir_submit, tid if isinstance(tid, str) else ""):
             return _early_block(
@@ -3064,7 +3135,7 @@ def run_gemini_app_agent(
     sub_args = ["agent-send", "--nonce", nonce]
     for c in connectors or ():
         sub_args.extend(["--connector", c])
-    return _run_mva_submission(
+    out = _run_mva_submission(
         brief_text=brief_text,
         capability="agent",
         sub_args=sub_args,
@@ -3086,6 +3157,17 @@ def run_gemini_app_agent(
         runner=runner,
         connectors=connectors,
     )
+    if submit and out.get("code") == "task_id_exists" and snap:
+        snap_dir_val = snap.get("snapshot_dir")
+        manifest_path_val = snap.get("manifest_path")
+        if snap_dir_val:
+            shutil.rmtree(str(snap_dir_val), ignore_errors=True)
+        if manifest_path_val:
+            try:
+                Path(manifest_path_val).unlink()
+            except OSError:
+                pass
+    return out
 
 
 def get_gemini_app_agent_status(
@@ -3140,6 +3222,7 @@ def get_gemini_app_agent_status(
 
     run_fn = runner if runner is not None else subprocess.run
     rc = 1
+    parsed_dict = False
     data: Dict[str, Any] = {}
     try:
         proc = run_fn(
@@ -3157,19 +3240,28 @@ def get_gemini_app_agent_status(
                 parsed = json.loads(raw.splitlines()[-1])
                 if isinstance(parsed, dict):
                     data = parsed
+                    parsed_dict = True
             except ValueError:
                 data = {}
     except Exception:
         rc = 1
         data = {}
 
-    helper_ok = bool(rc == 0 and data.get("ok", True))
+    helper_ok = bool(rc == 0 and parsed_dict and data.get("ok", False))
     nm = str(data.get("nonce_match_state") or data.get("nonceMatchState") or "")
     receipt_status = receipt.get("status", "UNKNOWN")
     raw_presence = data.get("presence") if "presence" in data else data.get("live_presence")
     presence_val = raw_presence if isinstance(raw_presence, str) else None
     out: Dict[str, Any] = dict(base)
-    if nm == "matched":
+    if not helper_ok:
+        out.update({
+            "ok": False,
+            "status": "UNKNOWN",
+            "correlated": False,
+            "code": str(data.get("error") or data.get("code") or "status_probe_failed"),
+            "live_state": "probe_failed",
+        })
+    elif nm == "matched":
         out.update({
             "ok": True,
             "correlated": True,
@@ -3189,9 +3281,9 @@ def get_gemini_app_agent_status(
             "is_running": bool(data.get("is_running", False)),
             "task_pill_found": bool(data.get("task_pill_found", False)),
         })
-    else:
+    elif nm == "not_found":
         out.update({
-            "ok": bool(helper_ok),
+            "ok": True,
             "correlated": False,
             "status": receipt_status,
             "code": "nonce_not_visible",
@@ -3199,6 +3291,14 @@ def get_gemini_app_agent_status(
             "live_presence": presence_val,
             "is_running": bool(data.get("is_running", False)),
             "task_pill_found": bool(data.get("task_pill_found", False)),
+        })
+    else:
+        out.update({
+            "ok": False,
+            "status": "UNKNOWN",
+            "correlated": False,
+            "code": str(data.get("error") or data.get("code") or "status_probe_failed"),
+            "live_state": "probe_failed",
         })
     out["local_artifact_path"] = local_artifact_path
     out["artifact_sha256"] = artifact_sha256
@@ -3846,6 +3946,10 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         brief_text, b_err = _safe_read_handoff_file(Path(args.brief).expanduser(), max_bytes=MAX_BRIEF_BYTES)
         if b_err or brief_text is None:
             return _emit({"ok": False, "status": "BLOCKED", "code": "unsafe_brief_file", "error": b_err, "auto_retried": False}, 2)
+        if args.brief:
+            brief_airgap_err = _check_brief_airgap(Path(args.brief))
+            if brief_airgap_err is not None:
+                return _emit({"ok": False, "status": "BLOCKED", "code": "airgap_blocked", "error": brief_airgap_err, "auto_retried": False}, 2)
         if args.task_id is not None:
             try:
                 _safe_task_id(args.task_id)
