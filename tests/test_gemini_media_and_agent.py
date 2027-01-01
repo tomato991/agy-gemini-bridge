@@ -1172,6 +1172,30 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         )
         self.assertEqual(calls, [])
 
+    def test_agent_missing_ax_helper_returns_ax_helper_not_built(self):
+        missing_ax = self.base / "missing-ax-helper"
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(gab, "DEFAULT_HELPER_BIN", missing_ax):
+            res = gab.run_gemini_app_agent(
+                "Inspect repository without AX helper",
+                self.proj,
+                mode="readonly",
+                submit=True,
+                task_id="agent-missing-ax-helper",
+                mounts_root=self.mounts_root,
+                manifests_root=self.manifests_root,
+                helper_bin=self.helper_bin,
+                state_dir=self.state_dir,
+                env={},
+                runner=None,
+            )
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["status"], "BLOCKED")
+        self.assertEqual(res["code"], "ax_helper_not_built")
+        self.assertFalse(
+            self.mounts_root.exists() and any(self.mounts_root.iterdir()),
+            "mounts_root must stay empty when the AX helper is missing",
+        )
+
     def test_agent_status_probe_failure_reports_probe_failed_not_nonce_not_visible(self):
         task_id = "agent-probe-fail-1"
 

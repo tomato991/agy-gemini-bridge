@@ -3065,6 +3065,8 @@ def run_gemini_app_agent(
                 ax_candidates.append(h_bin.parent / "gemini-ax-helper")
             ax_candidates.append(DEFAULT_HELPER_BIN)
             ax_bin = next((candidate for candidate in ax_candidates if candidate.is_file()), None)
+            if ax_bin is None:
+                return _early_block("ax_helper_not_built", "Run 'agy-bridge gemini-app build-helper' to verify Gemini.app mounts access before agent --submit")
             probe: Dict[str, Any] = {}
             if ax_bin is not None:
                 try:
