@@ -1567,6 +1567,53 @@ private func collectContentTexts(in contentPane: AXUIElement, composer: AXUIElem
     return texts
 }
 
+private func collectNonComposerTexts(in contentPane: AXUIElement, composer: AXUIElement? = nil) -> [String] {
+    var texts: [String] = []
+    let skip: (AXUIElement) -> Bool = { element in
+        if isSidebarOutline(element) { return true }
+        if let composer, CFEqual(element, composer) { return true }
+        let role = axRole(element)
+        return role == "AXTextArea" || role == "AXTextField"
+            || role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"
+    }
+    walkElements(root: contentPane, maxDepth: 22, maxNodes: 3000, skipSubtree: skip) { element, _ in
+        if isSidebarOutline(element) { return true }
+        if let composer, CFEqual(element, composer) { return true }
+        let role = axRole(element)
+        if role == "AXTextArea" || role == "AXTextField" { return true }
+        if role == "AXStaticText" {
+            let value = axString(element, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                texts.append(value)
+            }
+        }
+        return true
+    }
+    return texts
+}
+
+private func countMediaElements(in contentPane: AXUIElement) -> Int {
+    var count = 0
+    walkElements(root: contentPane, maxDepth: 22, maxNodes: 3000, skipSubtree: isSidebarOutline) { element, _ in
+        if isSidebarOutline(element) { return true }
+        let role = axRole(element)
+        if role == "AXImage" || role == "AXLink" || role == "AXVideo" {
+            count += 1
+            return true
+        }
+        if role == "AXButton" {
+            let desc = axDesc(element).lowercased()
+            let identifier = axID(element).lowercased()
+            if desc.contains("download") || desc.contains("\u{4e0b}\u{8f7d}")
+                || identifier.contains("download") {
+                count += 1
+            }
+        }
+        return true
+    }
+    return count
+}
+
 private func extractAssistantText(before: [String], after: [String], prompt: String) -> String {
     let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     var remaining = [String: Int]()
@@ -2176,6 +2223,7 @@ private func confirmTriggeredSend(
 private func settledMediaStatus(
     app: NSRunningApplication,
     baselineTexts: [String],
+    baselineMediaCount: Int,
     prompt: String,
     initialComposer: AXUIElement,
     sawStopInitial: Bool,
@@ -2184,7 +2232,8 @@ private func settledMediaStatus(
     let expectedPID = app.processIdentifier
     let composerDesc = axDesc(initialComposer)
     var sawStop = sawStopInitial
-    let deadline = Date().addingTimeInterval(min(timeoutSec, 90.0))
+    let deadline = Date().addingTimeInterval(max(1.0, min(timeoutSec, 90.0)))
+    var candidateSince: Date? = nil
     while Date() < deadline {
         guard let live = livePostSendWindow(expectedPID: expectedPID) else {
             return "maybe_sent"
@@ -2193,6 +2242,7 @@ private func settledMediaStatus(
         let pane = locatePanes(in: window).content ?? window
         if findStopButton(in: pane) != nil {
             sawStop = true
+            candidateSince = nil
             Thread.sleep(forTimeInterval: 0.25)
             continue
         }
@@ -2200,10 +2250,22 @@ private func settledMediaStatus(
             let activeComposer = findFirst(in: pane, maxDepth: 14, skipSubtree: isSidebarOutline, matching: { element in
                 axRole(element) == "AXTextArea" && axDesc(element) == composerDesc
             }) ?? findComposer(in: pane)
-            let nowTexts = collectContentTexts(in: pane, composer: activeComposer)
-            let hasNewContent = !extractAssistantText(before: baselineTexts, after: nowTexts, prompt: prompt).isEmpty
-                || nowTexts != baselineTexts
-            return hasNewContent ? "rendered" : "submitted"
+            let nowTexts = collectNonComposerTexts(in: pane, composer: activeComposer)
+            let hasAssistantOutput = !extractAssistantText(before: baselineTexts, after: nowTexts, prompt: prompt).isEmpty
+            let hasNewMedia = countMediaElements(in: pane) > baselineMediaCount
+            if hasAssistantOutput || hasNewMedia {
+                if candidateSince == nil {
+                    candidateSince = Date()
+                }
+                // Debounce 0.5s after stop clears so partial streaming or transient UI does not trip early.
+                if let since = candidateSince, Date().timeIntervalSince(since) >= 0.5 {
+                    return "rendered"
+                }
+            } else {
+                candidateSince = nil
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+            continue
         }
         // Confirmed without a stop button (e.g. composer cleared immediately).
         return "submitted"
@@ -2326,31 +2388,60 @@ private func handleImageGen(
     }
 
     let sendWindowLookup = lookupPrimaryWindow(for: app)
-    guard case .ok(let sendWindow) = sendWindowLookup else {
+    guard case .ok(let liveWin) = sendWindowLookup else {
         clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
         emitJSON([
-            "ok": false, "status": "failed", "view": "images", "error": windowLookupErrorCode(sendWindowLookup),
+            "ok": false, "status": "failed", "view": "images", "submitted": false,
+            "error": windowLookupErrorCode(sendWindowLookup),
             "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
         ], exitCode: 1)
     }
-    let sendPane = locatePanes(in: sendWindow).content ?? sendWindow
-    let sendComposer = findTextAreaByDesc(in: sendPane, needles: imageDescs) ?? findComposer(in: sendPane) ?? composer
+    guard matchesViewSignature("images", in: liveWin), findOpenMenus(in: liveWin).isEmpty else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "images", "submitted": false,
+            "error": "pre_send_window_verification_failed",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+    let sendPane = locatePanes(in: liveWin).content ?? liveWin
+    guard let sendComposer = findTextAreaByDesc(in: sendPane, needles: imageDescs) ?? findComposer(in: sendPane) else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "images", "submitted": false,
+            "error": "composer_not_found_in_live_window",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+    guard axString(sendComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines) == expectedTrimmed else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "images", "submitted": false,
+            "error": "composer_readback_mismatch_before_send",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+    let baselineMediaCount = countMediaElements(in: sendPane)
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
-        sendAttempted = true
-        _ = safePress(sendButton)
-    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
-              axBool(sendComposer, kAXFocusedAttribute) == true,
-              frontmostAppInfo().pid == app.processIdentifier {
-        sendAttempted = true
-        _ = postReturnToPID(app.processIdentifier)
+        sendAttempted = (safePress(sendButton) == .success)
+    }
+    if !sendAttempted,
+       guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
+       axBool(sendComposer, kAXFocusedAttribute) == true,
+       frontmostAppInfo().pid == app.processIdentifier {
+        sendAttempted = postReturnToPID(app.processIdentifier)
     }
 
     guard sendAttempted else {
         clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
         emitJSON([
             "ok": false, "status": "not_submittable", "view": "images",
-            "submitted": false, "error": "send_button_not_found",
+            "submitted": false, "error": "send_trigger_not_successful",
             "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
             "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
         ], exitCode: 1)
@@ -2359,7 +2450,7 @@ private func handleImageGen(
     // sendAttempted is now true: never clear the draft or send Escape from here on.
     let confirmation = confirmTriggeredSend(
         app: app, baselineTexts: baselineTexts, prompt: prompt,
-        initialComposer: composer, timeoutSec: timeoutSec
+        initialComposer: sendComposer, timeoutSec: timeoutSec
     )
     guard confirmation.confirmed else {
         emitJSON([
@@ -2370,7 +2461,8 @@ private func handleImageGen(
         ], exitCode: 1)
     }
     let finalStatus = settledMediaStatus(
-        app: app, baselineTexts: baselineTexts, prompt: prompt, initialComposer: composer,
+        app: app, baselineTexts: baselineTexts, baselineMediaCount: baselineMediaCount,
+        prompt: prompt, initialComposer: sendComposer,
         sawStopInitial: confirmation.sawStop, timeoutSec: timeoutSec
     )
     guard finalStatus != "maybe_sent" else {
@@ -2570,27 +2662,65 @@ private func handleVideoGen(
         ], exitCode: 1)
     }
 
-    var sendPane = freshPane
-    if case .ok(let currentWindow) = lookupPrimaryWindow(for: app) {
-        sendPane = locatePanes(in: currentWindow).content ?? currentWindow
+    let sendWindowLookup = lookupPrimaryWindow(for: app)
+    guard case .ok(let liveWin) = sendWindowLookup else {
+        clearDraftPreSubmitOnly(freshComposer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "videos", "submitted": false,
+            "error": windowLookupErrorCode(sendWindowLookup),
+            "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
+            "format_value_before": formatResult.before, "format_value_after": formatResult.after,
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+        ], exitCode: 1)
     }
-    let sendComposer = findTextAreaByDesc(in: sendPane, needles: videoDescs) ?? findComposer(in: sendPane) ?? freshComposer
+    guard matchesViewSignature("videos", in: liveWin), findOpenMenus(in: liveWin).isEmpty else {
+        clearDraftPreSubmitOnly(freshComposer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "videos", "submitted": false,
+            "error": "pre_send_window_verification_failed",
+            "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
+            "format_value_before": formatResult.before, "format_value_after": formatResult.after,
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+        ], exitCode: 1)
+    }
+    let sendPane = locatePanes(in: liveWin).content ?? liveWin
+    guard let sendComposer = findTextAreaByDesc(in: sendPane, needles: videoDescs) ?? findComposer(in: sendPane) else {
+        clearDraftPreSubmitOnly(freshComposer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "videos", "submitted": false,
+            "error": "composer_not_found_in_live_window",
+            "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
+            "format_value_before": formatResult.before, "format_value_after": formatResult.after,
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+        ], exitCode: 1)
+    }
+    guard axString(sendComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines) == expectedTrimmed else {
+        clearDraftPreSubmitOnly(freshComposer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "videos", "submitted": false,
+            "error": "composer_readback_mismatch_before_send",
+            "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
+            "format_value_before": formatResult.before, "format_value_after": formatResult.after,
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+        ], exitCode: 1)
+    }
+    let baselineMediaCount = countMediaElements(in: sendPane)
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
-        sendAttempted = true
-        _ = safePress(sendButton)
-    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: true),
-              axBool(sendComposer, kAXFocusedAttribute) == true,
-              frontmostAppInfo().pid == app.processIdentifier {
-        sendAttempted = true
-        _ = postReturnToPID(app.processIdentifier)
+        sendAttempted = (safePress(sendButton) == .success)
+    }
+    if !sendAttempted,
+       guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: true),
+       axBool(sendComposer, kAXFocusedAttribute) == true,
+       frontmostAppInfo().pid == app.processIdentifier {
+        sendAttempted = postReturnToPID(app.processIdentifier)
     }
 
     guard sendAttempted else {
         clearDraftPreSubmitOnly(freshComposer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
         emitJSON([
             "ok": false, "status": "not_submittable", "view": "videos", "submitted": false,
-            "error": "send_button_not_found_and_focus_not_allowed",
+            "error": "send_trigger_not_successful",
             "aspect_value_before": aspectResult.before, "aspect_value_after": aspectResult.after,
             "format_value_before": formatResult.before, "format_value_after": formatResult.after,
             "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
@@ -2600,7 +2730,7 @@ private func handleVideoGen(
     // Never clear or retry once sendAttempted is true (including maybe_sent).
     let confirmation = confirmTriggeredSend(
         app: app, baselineTexts: baselineTexts, prompt: prompt,
-        initialComposer: freshComposer, timeoutSec: timeoutSec
+        initialComposer: sendComposer, timeoutSec: timeoutSec
     )
     guard confirmation.confirmed else {
         emitJSON([
@@ -2613,7 +2743,8 @@ private func handleVideoGen(
         ], exitCode: 1)
     }
     let finalStatus = settledMediaStatus(
-        app: app, baselineTexts: baselineTexts, prompt: prompt, initialComposer: freshComposer,
+        app: app, baselineTexts: baselineTexts, baselineMediaCount: baselineMediaCount,
+        prompt: prompt, initialComposer: sendComposer,
         sawStopInitial: confirmation.sawStop, timeoutSec: timeoutSec
     )
     guard finalStatus != "maybe_sent" else {
@@ -2785,27 +2916,75 @@ private func handleAgentSend(
         ], exitCode: 1)
     }
 
-    var sendPane = contentPane
-    if case .ok(let currentWindow) = lookupPrimaryWindow(for: app) {
-        sendPane = locatePanes(in: currentWindow).content ?? currentWindow
+    guard ensureNoOpenMenus(for: app, allowFocus: allowFocus, timeoutSec: 1.0) else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "agent", "submitted": false,
+            "error": "open_menu_blocking",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+
+    let sendWindowLookup = lookupPrimaryWindow(for: app)
+    guard case .ok(let liveWin) = sendWindowLookup else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "agent", "submitted": false,
+            "error": windowLookupErrorCode(sendWindowLookup),
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+    guard matchesViewSignature("agent", in: liveWin), findOpenMenus(in: liveWin).isEmpty else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "agent", "submitted": false,
+            "error": "pre_send_window_verification_failed",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+    let sendPane = locatePanes(in: liveWin).content ?? liveWin
+    guard let sendComposer = findAgentComposer(in: sendPane)?.element ?? findComposer(in: sendPane) else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "agent", "submitted": false,
+            "error": "composer_not_found_in_live_window",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
+    }
+    guard axString(sendComposer, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines) == expectedTrimmed else {
+        clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
+        emitJSON([
+            "ok": false, "status": "failed", "view": "agent", "submitted": false,
+            "error": "composer_readback_mismatch_before_send",
+            "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
+        ], exitCode: 1)
     }
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
-        sendAttempted = true
-        _ = safePress(sendButton)
-    } else if guardedReturnEligible(composer: composer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
-              axBool(composer, kAXFocusedAttribute) == true,
-              frontmostAppInfo().pid == app.processIdentifier {
-        sendAttempted = true
-        _ = postReturnToPID(app.processIdentifier)
+        sendAttempted = (safePress(sendButton) == .success)
+    }
+    if !sendAttempted,
+       guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
+       axBool(sendComposer, kAXFocusedAttribute) == true,
+       frontmostAppInfo().pid == app.processIdentifier {
+        sendAttempted = postReturnToPID(app.processIdentifier)
     }
 
     guard sendAttempted else {
+        // Pre-trigger failure only: no action succeeded or Return was posted.
         clearDraftPreSubmitOnly(composer, expectedPrompt: prompt, expectedPID: app.processIdentifier)
         emitJSON([
             "ok": false, "status": "not_submittable", "view": "agent", "submitted": false,
-            "error": "send_button_not_found_and_focus_not_allowed",
+            "error": "send_trigger_not_successful",
+            "composer_kind": composerKind, "nonce_found": false,
+            "pre_fingerprint": preFingerprint,
             "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
+            "frontmost_before": frontmostDict(frontBefore), "frontmost_after": frontmostDict(frontmostAppInfo()),
         ], exitCode: 1)
     }
 
@@ -2816,7 +2995,7 @@ private func handleAgentSend(
     let extraConfirm: (AXUIElement) -> Bool = { window in
         let pane = locatePanes(in: window).content ?? window
         if !nonce.isEmpty {
-            let texts = collectContentTexts(in: pane, composer: nil)
+            let texts = collectNonComposerTexts(in: pane, composer: nil)
             if occurrenceCount(of: nonce, in: texts) > 0 {
                 nonceSeen = true
                 return true
@@ -2827,7 +3006,7 @@ private func handleAgentSend(
     }
     let confirmation = confirmTriggeredSend(
         app: app, baselineTexts: baselineTexts, prompt: prompt,
-        initialComposer: composer, timeoutSec: timeoutSec,
+        initialComposer: sendComposer, timeoutSec: timeoutSec,
         allowTextChange: false, extraCheck: extraConfirm
     )
     guard confirmation.confirmed else {
@@ -2861,7 +3040,7 @@ private func handleAgentSend(
             sawStop = true
         }
         lastPresence = readPresence(in: window)
-        let texts = collectContentTexts(in: pane, composer: nil)
+        let texts = collectNonComposerTexts(in: pane, composer: nil)
         if !nonce.isEmpty, occurrenceCount(of: nonce, in: texts) > 0 {
             nonceSeen = true
         }
@@ -2885,7 +3064,7 @@ private func handleAgentSend(
     }
     let finalWindow = finalLive
     let finalPane = locatePanes(in: finalWindow).content ?? finalWindow
-    let finalTexts = collectContentTexts(in: finalPane, composer: nil)
+    let finalTexts = collectNonComposerTexts(in: finalPane, composer: nil)
     if !nonce.isEmpty, occurrenceCount(of: nonce, in: finalTexts) > 0 {
         nonceSeen = true
     }
@@ -2925,7 +3104,7 @@ private func handleAgentStatus(nonce: String) -> Never {
     let spark = findElementByID("your_gemini_presence_spark", in: window)
     let taskPill = findElementByID("your_gemini_current_task_pill_accessibility", in: window)
     let composer = findAgentComposer(in: contentPane)?.element ?? findComposer(in: contentPane)
-    let texts = collectContentTexts(in: contentPane, composer: composer)
+    let texts = collectNonComposerTexts(in: contentPane, composer: composer)
     let nonceMatches = occurrenceCount(of: nonce, in: texts)
     let nonceState: String
     if nonce.isEmpty {
