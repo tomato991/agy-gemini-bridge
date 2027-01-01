@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -536,14 +537,14 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
                     "ok": True,
                     "status": "ok",
                     "nonce_match_state": "matched",
-                    "live_presence": "foreground",
+                    "presence": "忙",
                     "is_running": True,
                 },
                 m_calls,
             ),
         )
         self.assertIs(m_res["correlated"], True)
-        self.assertEqual(m_res["live_presence"], "foreground")
+        self.assertEqual(m_res["live_presence"], "忙")
         self.assertIs(m_res["is_running"], True)
         self.assertEqual(len(m_calls), 1)
         m_cmd = m_calls[0]
@@ -761,6 +762,136 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         self.assertEqual(blocked["status"], "BLOCKED")
         self.assertEqual(policy_calls, [])
 
+    def test_reusing_task_id_preserves_original_receipt(self):
+        task_id = "dup-1"
+        (self.proj / "dup_notes.txt").write_text("duplicate task regression notes\n", encoding="utf-8")
+        calls = []
+
+        def submit_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            return _completed(cmd, {"ok": True, "status": "submitted", "submitted": True})
+
+        first = gab.run_gemini_app_agent(
+            "Inspect the repository for duplicate task_id regression",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id=task_id,
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=submit_runner,
+        )
+        self.assertIs(first["ok"], True)
+        self.assertEqual(first["status"], "SUBMITTED")
+        rpath = self._receipt_path(task_id)
+        self.assertTrue(rpath.is_file())
+        original_nonce = first["nonce"]
+        original_bytes = rpath.read_bytes()
+        self.assertEqual(json.loads(original_bytes.decode("utf-8"))["nonce"], original_nonce)
+
+        # Different brief with the same task_id: blocked as task_id_exists, never re-dispatched.
+        second = gab.run_gemini_app_agent(
+            "A completely different brief that must never be dispatched",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id=task_id,
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=submit_runner,
+        )
+        self.assertIs(second["ok"], False)
+        self.assertEqual(second["status"], "BLOCKED")
+        self.assertEqual(second["code"], "task_id_exists")
+        self.assertEqual(rpath.read_bytes(), original_bytes)
+        self.assertEqual(len(calls), 1)
+
+        # Duplicate task_id takes precedence over airgap blocking and still preserves receipt.
+        airgap_proj = self.base / "airgap_project"
+        airgap_proj.mkdir()
+        (airgap_proj / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+        airgap_dup = gab.run_gemini_app_image(
+            "airgap duplicate attempt",
+            submit=True,
+            project_dir=airgap_proj,
+            task_id=task_id,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=submit_runner,
+        )
+        self.assertIs(airgap_dup["ok"], False)
+        self.assertEqual(airgap_dup["status"], "BLOCKED")
+        self.assertEqual(airgap_dup["code"], "task_id_exists")
+        self.assertEqual(rpath.read_bytes(), original_bytes)
+        self.assertEqual(len(calls), 1)
+
+        # Snapshot manifest for task_id already exists: still task_id_exists, never manifest_exists overwrite.
+        manifest_path = self.manifests_root / "{}.json".format(task_id)
+        self.assertTrue(manifest_path.is_file())
+        manifest_dup = gab.run_gemini_app_agent(
+            "Retry after snapshot manifest exists",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id=task_id,
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=submit_runner,
+        )
+        self.assertIs(manifest_dup["ok"], False)
+        self.assertEqual(manifest_dup["status"], "BLOCKED")
+        self.assertEqual(manifest_dup["code"], "task_id_exists")
+        self.assertEqual(rpath.read_bytes(), original_bytes)
+        self.assertEqual(json.loads(rpath.read_text(encoding="utf-8"))["nonce"], original_nonce)
+        self.assertEqual(len(calls), 1)
+
+    def test_killed_helper_submit_returns_maybe_sent(self):
+        task_id = "agent-killed-maybe-sent"
+        calls = []
+
+        def killed_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, -9, stdout="", stderr="killed")
+
+        res = gab.run_gemini_app_agent(
+            "Inspect repository before helper gets killed",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id=task_id,
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=killed_runner,
+        )
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["status"], "MAYBE_SENT")
+        self.assertIs(res["submitted"], True)
+        self.assertIs(res["auto_retried"], False)
+        self.assertEqual(len(calls), 1)
+        rpath = self._receipt_path(task_id)
+        self.assertTrue(rpath.is_file())
+        persisted = json.loads(rpath.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["status"], "MAYBE_SENT")
+        self.assertIs(persisted["submitted"], True)
+
     def test_non_macos_and_recursion_and_unsafe_brief_cli(self):
         calls = []
 
@@ -872,7 +1003,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
             "sub = sys.argv[1] if len(sys.argv) > 1 else ''\n"
             "if sub == 'agent-status':\n"
             "    out = {{'ok': True, 'status': 'ok', 'nonce_match_state': 'matched', "
-            "'live_presence': 'foreground', 'is_running': True}}\n"
+            "'presence': '忙', 'is_running': True}}\n"
             "elif '--submit' in sys.argv:\n"
             "    out = {{'ok': True, 'status': 'submitted', 'submitted': True}}\n"
             "else:\n"
@@ -890,8 +1021,9 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
 
         def invoke(argv):
             out_buf = io.StringIO()
-            with contextlib.redirect_stdout(out_buf):
-                rc = gab.cli_main(argv)
+            with mock.patch.object(gab.sys, "platform", "darwin"):
+                with contextlib.redirect_stdout(out_buf):
+                    rc = gab.cli_main(argv)
             return rc, json.loads(out_buf.getvalue())
 
         rc_img, res_img = invoke(
@@ -969,6 +1101,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         )
         self.assertEqual(rc_st, 0, res_st)
         self.assertIs(res_st.get("correlated"), True)
+        self.assertEqual(res_st["live_presence"], "忙")
 
         logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         subcommands = [entry[1] for entry in logged if len(entry) > 1]
