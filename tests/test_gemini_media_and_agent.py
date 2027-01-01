@@ -1114,6 +1114,186 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         ag_entry = next(e for e in logged if len(e) > 1 and e[1] == "agent-send")
         self.assertEqual(_flag_value(ag_entry, "--connector"), "google_drive")
 
+    def test_agent_preflight_rejects_before_snapshot_and_blocks_disconnected_mounts(self):
+        (self.proj / "preflight.txt").write_text("preflight regression\n", encoding="utf-8")
+        calls = []
+
+        def fake_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            return _completed(cmd, {"ok": True, "status": "submitted", "submitted": True})
+
+        def run_agent(brief, **overrides):
+            kwargs = dict(
+                mode="readonly",
+                submit=True,
+                task_id="agent-preflight-default",
+                mounts_root=self.mounts_root,
+                manifests_root=self.manifests_root,
+                helper_bin=self.helper_bin,
+                state_dir=self.state_dir,
+                platform_name="darwin",
+                env={},
+                runner=fake_runner,
+            )
+            kwargs.update(overrides)
+            return gab.run_gemini_app_agent(brief, self.proj, **kwargs)
+
+        missing_helper = self.base / "missing-ext-helper"
+        cases = [
+            ("", {}),
+            ("   \n\t  ", {}),
+            ("Inspect before snapshot", {"helper_bin": missing_helper}),
+            ("   ", {"helper_bin": missing_helper}),
+        ]
+        for idx, (brief, overrides) in enumerate(cases):
+            overrides = dict(overrides, task_id="agent-pf-{}".format(idx))
+            res = run_agent(brief, **overrides)
+            self.assertIs(res["ok"], False, res)
+            self.assertEqual(res["status"], "BLOCKED", res)
+            self.assertIsNone(res["snapshot_id"])
+            self.assertFalse(
+                self.mounts_root.exists() and any(self.mounts_root.iterdir()),
+                "mounts_root leaked a snapshot on preflight failure: {}".format(overrides),
+            )
+        self.assertEqual(calls, [])
+
+        disc = run_agent(
+            "Inspect with disconnected mounts",
+            mounts_connected=False,
+            task_id="agent-pf-mounts-disconnected",
+        )
+        self.assertIs(disc["ok"], False)
+        self.assertEqual(disc["status"], "BLOCKED")
+        self.assertEqual(disc["code"], "mounts_not_connected")
+        self.assertIsNone(disc["snapshot_id"])
+        self.assertFalse(
+            self.mounts_root.exists() and any(self.mounts_root.iterdir()),
+            "mounts_root must stay empty when mounts are disconnected",
+        )
+        self.assertEqual(calls, [])
+
+    def test_agent_status_probe_failure_reports_probe_failed_not_nonce_not_visible(self):
+        task_id = "agent-probe-fail-1"
+
+        def submit_runner(cmd, **kwargs):
+            return _completed(cmd, {"ok": True, "status": "submitted", "submitted": True})
+
+        created = gab.run_gemini_app_agent(
+            "Inspect repository for status probe regression",
+            self.proj,
+            mode="readonly",
+            submit=True,
+            task_id=task_id,
+            mounts_root=self.mounts_root,
+            manifests_root=self.manifests_root,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=submit_runner,
+        )
+        self.assertIs(created["ok"], True)
+        self.assertTrue(self._receipt_path(task_id).is_file())
+
+        calls = []
+
+        def probe_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            return _completed(
+                cmd,
+                {"ok": False, "status": "unknown", "error": "gemini_not_running"},
+                returncode=1,
+            )
+
+        res = gab.get_gemini_app_agent_status(
+            task_id,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=probe_runner,
+        )
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["status"], "UNKNOWN")
+        self.assertIs(res["correlated"], False)
+        self.assertEqual(res["code"], "gemini_not_running")
+        self.assertEqual(res["live_state"], "probe_failed")
+        self.assertNotEqual(res["code"], "nonce_not_visible")
+        self.assertEqual(len(calls), 1)
+
+    def test_cli_brief_from_airgapped_dir_blocked_without_dir_flag(self):
+        air_dir = self.base / "airgapped-media"
+        sub_dir = air_dir / "sub"
+        sub_dir.mkdir(parents=True)
+        (air_dir / ".agy-bridge-policy.toml").write_text("airgap = true\n", encoding="utf-8")
+        root_brief = air_dir / "brief.txt"
+        root_brief.write_text("Create an airgapped concept image\n", encoding="utf-8")
+        sub_brief = sub_dir / "brief.txt"
+        sub_brief.write_text("Create an airgapped concept from subdir\n", encoding="utf-8")
+
+        def invoke(argv):
+            buf = io.StringIO()
+            with mock.patch.object(gab.sys, "platform", "darwin"):
+                with contextlib.redirect_stdout(buf):
+                    rc = gab.cli_main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        cases = [
+            ["image", "--brief", str(sub_brief)],
+            ["image", "--brief", str(root_brief)],
+            ["video", "--brief", str(sub_brief), "--format", "gif", "--aspect", "16:9"],
+            ["video", "--brief", str(root_brief), "--format", "gif", "--aspect", "16:9"],
+        ]
+        for idx, extra in enumerate(cases):
+            argv = list(extra) + [
+                "--task-id", "cli-airgap-{}".format(idx),
+                "--ext-helper-bin", str(self.helper_bin),
+                "--state-dir", str(self.state_dir),
+            ]
+            self.assertNotIn("--dir", argv)
+            rc, out = invoke(argv)
+            self.assertEqual(rc, 2, out)
+            self.assertEqual(out.get("status"), "BLOCKED", out)
+
+    def test_duplicate_image_task_id_rejected_under_reservation(self):
+        task_id = "img-dup-1"
+        calls = []
+        receipt_seen_during_run = []
+
+        def fake_runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            rpath = self._receipt_path(task_id)
+            receipt_seen_during_run.append(
+                json.loads(rpath.read_text(encoding="utf-8")) if rpath.is_file() else None
+            )
+            return _completed(cmd, {"ok": True, "status": "submitted", "submitted": True})
+
+        kwargs = dict(
+            submit=True,
+            task_id=task_id,
+            project_dir=self.proj,
+            helper_bin=self.helper_bin,
+            state_dir=self.state_dir,
+            platform_name="darwin",
+            env={},
+            runner=fake_runner,
+        )
+        first = gab.run_gemini_app_image("Generate the original mountain icon", **kwargs)
+        self.assertIs(first["ok"], True, first)
+        self.assertEqual(first["status"], "SUBMITTED")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self._receipt_path(task_id).is_file())
+        if receipt_seen_during_run and receipt_seen_during_run[0] is not None:
+            self.assertEqual(receipt_seen_during_run[0].get("status"), "MAYBE_SENT")
+
+        original_bytes = self._receipt_path(task_id).read_bytes()
+        second = gab.run_gemini_app_image("Generate a duplicate that must not dispatch", **kwargs)
+        self.assertIs(second["ok"], False)
+        self.assertEqual(second["status"], "BLOCKED")
+        self.assertEqual(second["code"], "task_id_exists")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._receipt_path(task_id).read_bytes(), original_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
