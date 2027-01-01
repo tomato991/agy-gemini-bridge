@@ -692,6 +692,11 @@ private func matchesViewSignature(_ view: String, in window: AXUIElement) -> Boo
             axRole(element) == "AXButton" && axDesc(element) == target
         }) != nil
     }
+    func hasAnyButtonDesc(_ targets: [String]) -> Bool {
+        findFirst(in: contentPane, maxDepth: 16, skipSubtree: isSidebarOutline, matching: { element in
+            axRole(element) == "AXButton" && targets.contains(axDesc(element))
+        }) != nil
+    }
 
     switch view {
     case "images":
@@ -707,8 +712,8 @@ private func matchesViewSignature(_ view: String, in window: AXUIElement) -> Boo
         ]) {
             return true
         }
-        return hasButtonDesc("\u{89c6}\u{9891}\u{5bbd}\u{9ad8}\u{6bd4}")
-            && hasButtonDesc("\u{89c6}\u{9891}\u{683c}\u{5f0f}")
+        return hasAnyButtonDesc(["\u{89c6}\u{9891}\u{5bbd}\u{9ad8}\u{6bd4}", "Video aspect ratio", "Aspect ratio"])
+            && hasAnyButtonDesc(["\u{89c6}\u{9891}\u{683c}\u{5f0f}", "Video format", "Format"])
     case "agent":
         if findFirst(in: contentPane, maxDepth: 16, skipSubtree: isSidebarOutline, matching: { element in
             let identifier = axID(element)
@@ -2041,14 +2046,14 @@ private func clearDraftPreSubmitOnly(_ composer: AXUIElement, expectedPrompt: St
     _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
 }
 
-private func findButtonByExactDesc(in root: AXUIElement, desc: String) -> AXUIElement? {
+private func findButtonByExactDesc(in root: AXUIElement, descs: [String]) -> AXUIElement? {
     findFirst(in: root, maxDepth: 18, skipSubtree: isSidebarOutline, matching: { element in
-        axRole(element) == "AXButton" && axDesc(element) == desc
+        axRole(element) == "AXButton" && descs.contains(axDesc(element))
     })
 }
 
 private func selectVideoMenuOption(
-    buttonDesc: String,
+    buttonDescs: [String],
     matchTitles: [String],
     expectedReadbackSubstrings: [String],
     requireStrictReadback: Bool,
@@ -2066,7 +2071,7 @@ private func selectVideoMenuOption(
     guard case .ok(let liveWindow) = resolved else {
         return (false, "", "", windowLookupErrorCode(resolved))
     }
-    guard let button = findButtonByExactDesc(in: liveWindow, desc: buttonDesc) else {
+    guard let button = findButtonByExactDesc(in: liveWindow, descs: buttonDescs) else {
         return (false, "", "", "menu_button_not_found")
     }
     let before = axString(button, kAXValueAttribute)
@@ -2105,7 +2110,7 @@ private func selectVideoMenuOption(
     let closed = ensureNoOpenMenus(for: app, allowFocus: allowFocus, timeoutSec: 1.5)
     var after = before
     if case .ok(let freshWindow) = lookupPrimaryWindow(for: app),
-       let freshButton = findButtonByExactDesc(in: freshWindow, desc: buttonDesc) {
+       let freshButton = findButtonByExactDesc(in: freshWindow, descs: buttonDescs) {
         after = axString(freshButton, kAXValueAttribute)
     } else {
         after = axString(button, kAXValueAttribute)
@@ -2119,15 +2124,15 @@ private func selectVideoMenuOption(
             return (false, before, after, "menu_readback_mismatch")
         }
     } else {
-        // Non-strict fallback (video format): tolerate the value staying "格式",
-        // but never accept a readback that switched to GIF or another mismatch.
+        // Non-strict fallback (video format): tolerate the value staying on an
+        // unchanged format placeholder, but never accept GIF or another mismatch.
         let trimmedAfter = after.trimmingCharacters(in: .whitespacesAndNewlines)
         let afterLower = trimmedAfter.lowercased()
         guard !afterLower.contains("gif") else {
             return (false, before, after, "menu_readback_mismatch")
         }
         let matchedExpected = expectedReadbackSubstrings.contains(where: { after.contains($0) })
-        let stayedFormatPlaceholder = trimmedAfter == "格式" || trimmedAfter == "视频格式"
+        let stayedFormatPlaceholder = ["格式", "视频格式", "format", "video format"].contains(afterLower)
         guard matchedExpected || stayedFormatPlaceholder else {
             return (false, before, after, "menu_readback_mismatch")
         }
@@ -2230,7 +2235,6 @@ private func settledMediaStatus(
     timeoutSec: Double
 ) -> String {
     let expectedPID = app.processIdentifier
-    let composerDesc = axDesc(initialComposer)
     var sawStop = sawStopInitial
     let deadline = Date().addingTimeInterval(max(1.0, min(timeoutSec, 90.0)))
     var candidateSince: Date? = nil
@@ -2247,13 +2251,8 @@ private func settledMediaStatus(
             continue
         }
         if sawStop {
-            let activeComposer = findFirst(in: pane, maxDepth: 14, skipSubtree: isSidebarOutline, matching: { element in
-                axRole(element) == "AXTextArea" && axDesc(element) == composerDesc
-            }) ?? findComposer(in: pane)
-            let nowTexts = collectNonComposerTexts(in: pane, composer: activeComposer)
-            let hasAssistantOutput = !extractAssistantText(before: baselineTexts, after: nowTexts, prompt: prompt).isEmpty
             let hasNewMedia = countMediaElements(in: pane) > baselineMediaCount
-            if hasAssistantOutput || hasNewMedia {
+            if hasNewMedia {
                 if candidateSince == nil {
                     candidateSince = Date()
                 }
@@ -2428,12 +2427,11 @@ private func handleImageGen(
     let baselineMediaCount = countMediaElements(in: sendPane)
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
-        sendAttempted = (safePress(sendButton) == .success)
-    }
-    if !sendAttempted,
-       guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
-       axBool(sendComposer, kAXFocusedAttribute) == true,
-       frontmostAppInfo().pid == app.processIdentifier {
+        // Any safePress call on sendButton is indeterminate: treat as attempted,
+        // never fall back to Return, and never report not_submittable.
+        _ = safePress(sendButton)
+        sendAttempted = true
+    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false) {
         sendAttempted = postReturnToPID(app.processIdentifier)
     }
 
@@ -2523,8 +2521,10 @@ private func handleVideoGen(
             "local_artifact_path": jsonNull(), "artifact_sha256": jsonNull(),
         ], exitCode: 1)
     }
-    let aspectButton = findButtonByExactDesc(in: contentPane, desc: "视频宽高比")
-    let formatButton = findButtonByExactDesc(in: contentPane, desc: "视频格式")
+    let aspectButtonDescs = ["视频宽高比", "Video aspect ratio", "Aspect ratio"]
+    let formatButtonDescs = ["视频格式", "Video format", "Format"]
+    let aspectButton = findButtonByExactDesc(in: contentPane, descs: aspectButtonDescs)
+    let formatButton = findButtonByExactDesc(in: contentPane, descs: formatButtonDescs)
     if let draftError = checkComposerEmptyForSend(composer) {
         emitJSON([
             "ok": false, "status": "failed", "view": "videos", "error": draftError,
@@ -2562,14 +2562,14 @@ private func handleVideoGen(
     let aspectTitles: [String]
     let aspectExpected: [String]
     if aspect == "16:9" {
-        aspectTitles = ["横向 (16:9)"]
-        aspectExpected = ["横向", "16:9"]
+        aspectTitles = ["横向 (16:9)", "Landscape (16:9)", "16:9"]
+        aspectExpected = ["横向", "Landscape", "16:9"]
     } else {
-        aspectTitles = ["纵向 (9:16)"]
-        aspectExpected = ["纵向", "9:16"]
+        aspectTitles = ["纵向 (9:16)", "Portrait (9:16)", "9:16"]
+        aspectExpected = ["纵向", "Portrait", "9:16"]
     }
     let aspectResult = selectVideoMenuOption(
-        buttonDesc: "视频宽高比",
+        buttonDescs: aspectButtonDescs,
         matchTitles: aspectTitles,
         expectedReadbackSubstrings: aspectExpected,
         requireStrictReadback: true,
@@ -2585,10 +2585,10 @@ private func handleVideoGen(
         ], exitCode: 1)
     }
 
-    let formatTitles: [String] = format == "gif" ? ["GIF"] : ["视频"]
+    let formatTitles: [String] = format == "gif" ? ["GIF", "gif"] : ["视频", "Video"]
     let formatExpected: [String] = format == "gif" ? ["GIF", "gif"] : ["视频", "Video"]
     let formatResult = selectVideoMenuOption(
-        buttonDesc: "视频格式",
+        buttonDescs: formatButtonDescs,
         matchTitles: formatTitles,
         expectedReadbackSubstrings: formatExpected,
         requireStrictReadback: format == "gif",
@@ -2707,12 +2707,11 @@ private func handleVideoGen(
     let baselineMediaCount = countMediaElements(in: sendPane)
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
-        sendAttempted = (safePress(sendButton) == .success)
-    }
-    if !sendAttempted,
-       guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: true),
-       axBool(sendComposer, kAXFocusedAttribute) == true,
-       frontmostAppInfo().pid == app.processIdentifier {
+        // Any safePress call on sendButton is indeterminate: treat as attempted,
+        // never fall back to Return, and never report not_submittable.
+        _ = safePress(sendButton)
+        sendAttempted = true
+    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: true) {
         sendAttempted = postReturnToPID(app.processIdentifier)
     }
 
@@ -2966,12 +2965,11 @@ private func handleAgentSend(
     }
     var sendAttempted = false
     if let sendButton = findMediaSendButton(in: sendPane) {
-        sendAttempted = (safePress(sendButton) == .success)
-    }
-    if !sendAttempted,
-       guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false),
-       axBool(sendComposer, kAXFocusedAttribute) == true,
-       frontmostAppInfo().pid == app.processIdentifier {
+        // Any safePress call on sendButton is indeterminate: treat as attempted,
+        // never fall back to Return, and never report not_submittable.
+        _ = safePress(sendButton)
+        sendAttempted = true
+    } else if guardedReturnEligible(composer: sendComposer, app: app, allowFocus: allowFocus, focusIfNeeded: false) {
         sendAttempted = postReturnToPID(app.processIdentifier)
     }
 
