@@ -537,14 +537,14 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
                     "ok": True,
                     "status": "ok",
                     "nonce_match_state": "matched",
-                    "presence": "忙",
+                    "presence": "\u5fd9",
                     "is_running": True,
                 },
                 m_calls,
             ),
         )
         self.assertIs(m_res["correlated"], True)
-        self.assertEqual(m_res["live_presence"], "忙")
+        self.assertEqual(m_res["live_presence"], "\u5fd9")
         self.assertIs(m_res["is_running"], True)
         self.assertEqual(len(m_calls), 1)
         m_cmd = m_calls[0]
@@ -1003,7 +1003,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
             "sub = sys.argv[1] if len(sys.argv) > 1 else ''\n"
             "if sub == 'agent-status':\n"
             "    out = {{'ok': True, 'status': 'ok', 'nonce_match_state': 'matched', "
-            "'presence': '忙', 'is_running': True}}\n"
+            "'presence': '\u5fd9', 'is_running': True}}\n"
             "elif '--submit' in sys.argv:\n"
             "    out = {{'ok': True, 'status': 'submitted', 'submitted': True}}\n"
             "else:\n"
@@ -1101,7 +1101,7 @@ class TestGeminiMediaAndAgentContract(unittest.TestCase):
         )
         self.assertEqual(rc_st, 0, res_st)
         self.assertIs(res_st.get("correlated"), True)
-        self.assertEqual(res_st["live_presence"], "忙")
+        self.assertEqual(res_st["live_presence"], "\u5fd9")
 
         logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         subcommands = [entry[1] for entry in logged if len(entry) > 1]
