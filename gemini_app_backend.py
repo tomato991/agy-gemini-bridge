@@ -2400,7 +2400,21 @@ def _mva_receipts_dir(state_dir: Path) -> Path:
     return Path(state_dir).expanduser() / "media_agent_receipts"
 
 
-def _write_mva_receipt(state_dir: Path, task_id: str, payload: Dict[str, Any]) -> None:
+def _mva_receipt_exists(state_dir: Path, task_id: str) -> bool:
+    """Return True if a receipt file or symlink already exists for task_id."""
+    if not task_id or not isinstance(task_id, str) or not _SAFE_TASK_ID_RE.fullmatch(task_id):
+        return False
+    rdir = _mva_receipts_dir(state_dir)
+    return os.path.lexists(str(rdir / "{}.json".format(task_id)))
+
+
+def _write_mva_receipt(
+    state_dir: Path,
+    task_id: str,
+    payload: Dict[str, Any],
+    *,
+    allow_overwrite: bool = False,
+) -> None:
     """Atomically persist a media/agent receipt under an exclusive flock."""
     _safe_task_id(task_id)
     rdir = _mva_receipts_dir(state_dir)
@@ -2424,6 +2438,12 @@ def _write_mva_receipt(state_dir: Path, task_id: str, payload: Dict[str, Any]) -
         if _fcntl is not None:
             _fcntl.flock(lfd, _fcntl.LOCK_EX)
         try:
+            final_path = rdir / "{}.json".format(task_id)
+            if not allow_overwrite and os.path.lexists(str(final_path)):
+                raise GeminiAppPolicyError(
+                    "task_id_exists",
+                    "Receipt already exists for task_id; refusing to overwrite",
+                )
             raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
             if len(raw) > _MAX_MVA_RECEIPT_BYTES:
                 trimmed = dict(payload)
@@ -2439,7 +2459,6 @@ def _write_mva_receipt(state_dir: Path, task_id: str, payload: Dict[str, Any]) -
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            final_path = rdir / "{}.json".format(task_id)
             os.replace(str(tmp_path), str(final_path))
             tmp_path = None
             dfd = os.open(str(rdir), os.O_RDONLY)
@@ -2664,6 +2683,13 @@ def _run_mva_submission(
         return _mva_block(receipt, exc.code, exc.message)
     receipt["task_id"] = tid
 
+    if submit and _mva_receipt_exists(s_dir, tid):
+        return _mva_block(
+            receipt,
+            "task_id_exists",
+            "Receipt already exists for task_id; refusing to overwrite",
+        )
+
     if plat != "darwin":
         return _mva_block(receipt, "unsupported_platform", "macOS only", s_dir=s_dir, persist=persist)
     try:
@@ -2702,6 +2728,8 @@ def _run_mva_submission(
     fg_before = dict(receipt["foreground_before"])
     fg_after = dict(receipt["foreground_after"])
     timed_out = False
+    raw_stdout = ""
+    parsed_dict = False
     data: Dict[str, Any] = {}
     rc = 1
     stderr_text = ""
@@ -2748,14 +2776,15 @@ def _run_mva_submission(
     if not timed_out and proc is not None:
         rc = int(getattr(proc, "returncode", 1))
         stderr_text = str(getattr(proc, "stderr", "") or "")
-        raw = str(getattr(proc, "stdout", "") or "").strip()
-        if raw:
+        raw_stdout = str(getattr(proc, "stdout", "") or "").strip()
+        if raw_stdout:
             try:
-                parsed = json.loads(raw.splitlines()[-1])
+                parsed = json.loads(raw_stdout.splitlines()[-1])
                 if isinstance(parsed, dict):
                     data = parsed
+                    parsed_dict = True
             except ValueError:
-                data = {"ok": False, "error": raw[:300]}
+                data = {"ok": False, "error": raw_stdout[:300]}
         if "frontmost_before" in data and data.get("frontmost_before") not in (None, ""):
             fg_before = _normalize_foreground(data.get("frontmost_before"))
         if "frontmost_after" in data and data.get("frontmost_after") not in (None, ""):
@@ -2783,6 +2812,18 @@ def _run_mva_submission(
             "status": "FAILED",
             "code": "helper_invocation_failed",
             "error": stderr_text[:300] or "helper invocation failed",
+            "local_artifact_path": None,
+            "artifact_sha256": None,
+        })
+    elif submit and (rc < 0 or not raw_stdout or not parsed_dict):
+        receipt.update({
+            "ok": False,
+            "status": "MAYBE_SENT",
+            "code": "helper_terminated_indeterminate",
+            "error": "Helper terminated or returned unparseable output during submit; outcome is indeterminate",
+            "submitted": True,
+            "dry_run": False,
+            "auto_retried": False,
             "local_artifact_path": None,
             "artifact_sha256": None,
         })
@@ -2961,6 +3002,12 @@ def run_gemini_app_agent(
     snapshot_id: Optional[str] = None
     snapshot_manifest_sha256: Optional[str] = None
     if submit:
+        s_dir_submit = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
+        if _mva_receipt_exists(s_dir_submit, tid if isinstance(tid, str) else ""):
+            return _early_block(
+                "task_id_exists",
+                "Receipt already exists for task_id; refusing to overwrite",
+            )
         try:
             snap = build_sanitized_snapshot(
                 project_dir,
@@ -2981,7 +3028,11 @@ def run_gemini_app_agent(
             )
             s_dir_blk = (state_dir if state_dir is not None else DEFAULT_STATE_DIR).expanduser().resolve()
             out = _mva_block(_agent_fields(rcpt), exc.code, exc.message)
-            if _SAFE_TASK_ID_RE.fullmatch(out["task_id"]):
+            if (
+                exc.code not in ("manifest_exists", "task_id_exists")
+                and _SAFE_TASK_ID_RE.fullmatch(out["task_id"])
+                and not _mva_receipt_exists(s_dir_blk, out["task_id"])
+            ):
                 try:
                     _write_mva_receipt(s_dir_blk, out["task_id"], out)
                 except Exception:
@@ -3115,6 +3166,8 @@ def get_gemini_app_agent_status(
     helper_ok = bool(rc == 0 and data.get("ok", True))
     nm = str(data.get("nonce_match_state") or data.get("nonceMatchState") or "")
     receipt_status = receipt.get("status", "UNKNOWN")
+    raw_presence = data.get("presence") if "presence" in data else data.get("live_presence")
+    presence_val = raw_presence if isinstance(raw_presence, str) else None
     out: Dict[str, Any] = dict(base)
     if nm == "matched":
         out.update({
@@ -3122,7 +3175,7 @@ def get_gemini_app_agent_status(
             "correlated": True,
             "status": receipt_status,
             "code": "",
-            "live_presence": data.get("live_presence"),
+            "live_presence": presence_val,
             "is_running": bool(data.get("is_running", False)),
             "task_pill_found": bool(data.get("task_pill_found", False)),
         })
@@ -3132,7 +3185,7 @@ def get_gemini_app_agent_status(
             "correlated": False,
             "status": "UNKNOWN",
             "code": "ambiguous_nonce_match",
-            "live_presence": data.get("live_presence"),
+            "live_presence": presence_val,
             "is_running": bool(data.get("is_running", False)),
             "task_pill_found": bool(data.get("task_pill_found", False)),
         })
@@ -3143,7 +3196,7 @@ def get_gemini_app_agent_status(
             "status": receipt_status,
             "code": "nonce_not_visible",
             "live_state": "not_visible_in_active_view",
-            "live_presence": data.get("live_presence"),
+            "live_presence": presence_val,
             "is_running": bool(data.get("is_running", False)),
             "task_pill_found": bool(data.get("task_pill_found", False)),
         })
